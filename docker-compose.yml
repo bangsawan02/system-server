@@ -34,6 +34,9 @@ services:
       - "127.0.0.1:2222:22"        # SSH (openssh bawaan)
       - "127.0.0.1:5055:5055"      # Gateway project (bind aplikasi ke 0.0.0.0:5055)
       - "127.0.0.1:4096:4096"      # OpenCode v2.5.1 (web UI dan API)
+      # Xray (projects/xray) sengaja TANPA mapping port di sini: aksesnya lewat
+      # docker-compose.host.yml (network_mode: host) — bind 0.0.0.0:443 di dalam
+      # container langsung menjadi port 443 host. Lihat projects/xray/README.md.
 
     environment:
       SERVER_TOKEN: ""

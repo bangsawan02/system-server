@@ -1,0 +1,35 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "access": "/data/xray/logs/access.log",
+    "error": "/data/xray/logs/error.log"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-reality-in",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "00000000-0000-0000-0000-000000000000", "flow": "xtls-rprx-vision" }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "target": "www.microsoft.com:443",
+          "xver": 0,
+          "serverNames": ["www.microsoft.com"],
+          "privateKey": "CHANGE_ME_PRIVATE_KEY_FROM_xray_x25519",
+          "shortIds": ["0123456789abcdef"]
+        }
+      },
+      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+    }
+  ],
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+}

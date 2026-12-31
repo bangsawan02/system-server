@@ -1,0 +1,10 @@
+# Binary lokal yang diunduh run.sh (fallback; utama di /data/toolchains & /usr/local/bin)
+xray/
+xray
+.cache/
+
+# Rahasia & data runtime — JANGAN commit (utama memang di /data/xray)
+config.json
+client.txt
+data/
+*.log

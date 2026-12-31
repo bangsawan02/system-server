@@ -226,4 +226,4 @@ system-server/
     - "127.0.0.1:443:443"
     - "127.0.0.1:8080:8080"
   ```
-  Setelah itu project proxy tinggal diletakkan di `projects/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/xray","mode":"background"}`.
+  Setelah itu project proxy tinggal diletakkan di `projects/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/xray","mode":"background"}`. Bila memakai `docker-compose.host.yml` (`network_mode: host`), mapping `ports:` tidak diperlukan sama sekali: bind `0.0.0.0` aplikasi (mis. Xray di 443) langsung menjadi port host — lihat catatan di file override itu dan `projects/xray/README.md`.
