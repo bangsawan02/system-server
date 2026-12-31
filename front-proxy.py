@@ -20,6 +20,7 @@ Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
 
 import http.client
 import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -40,6 +41,13 @@ REQ_DROP = {
     "content-length",
 }
 RESP_DROP = {"connection", "keep-alive", "transfer-encoding"}
+
+SYSTEM_PATHS = {"/", "/healthz", "/health", "/info", "/tools", "/exec", "/run"}
+SYSTEM_PREFIXES = ("/files/", "/repo/")
+
+
+def _is_system_path(path):
+    return path in SYSTEM_PATHS or path.startswith(SYSTEM_PREFIXES)
 
 
 class BadRequest(Exception):
@@ -63,6 +71,8 @@ def _gateway_path(raw_path, headers):
             matched = path == prefix or path.startswith(prefix + "/")
         if matched:
             break
+    if not matched and "oc=1" in (headers.get("Cookie") or "") and not _is_system_path(path):
+        matched = True
     if not matched:
         referer = urlsplit(headers.get("Referer", ""))
         matched = referer.path == "/oc" or referer.path.startswith("/oc/")
@@ -175,6 +185,33 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return
 
+        ctype = (resp.getheader("Content-Type") or "")
+        if self.command != "HEAD" and "text/html" in ctype.lower():
+            try:
+                raw = resp.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""
+            inject = (b"<script>try{var p=location.pathname;"
+                      b"if(p==='/oc'||p.indexOf('/oc/')===0){history.replaceState(null,'',p.slice(3)+location.search+location.hash||'/')}"
+                      b"document.cookie='oc=1;path=/;max-age=604800'}catch(e){}</script>")
+            if re.search(br"<head[^>]*>", raw, re.I):
+                raw = re.sub(br"<head[^>]*>", lambda m: m.group(0) + inject, raw, count=1, flags=re.I)
+            else:
+                raw = inject + raw
+            self.send_response_only(resp.status, resp.reason)
+            for key, value in resp.getheaders():
+                if key.lower() in RESP_DROP or key.lower() in ("content-length", "set-cookie"):
+                    continue
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Set-Cookie", "oc=1; path=/; max-age=604800")
+            self.end_headers()
+            if raw:
+                self.wfile.write(raw)
+            self.wfile.flush()
+            conn.close()
+            return
+
         try:
             self.send_response_only(resp.status, resp.reason)
             has_length = False
@@ -260,6 +297,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self):
         if _gateway_path(self.path, self.headers):
+            parsed = urlsplit(self.path)
+            pth = parsed.path or "/"
+            if not (pth == "/oc" or pth.startswith("/oc/")):
+                is_up = any(
+                    pth.startswith(x) if x.endswith("/") else (pth == x or pth.startswith(x + "/"))
+                    for x in UPSTREAM_PREFIXES
+                )
+                if not is_up:
+                    self.path = "/oc" + pth + (("?" + parsed.query) if parsed.query else "")
             self._proxy(GATEWAY_PORT)
         else:
             self._proxy(SYSTEM_PORT)
