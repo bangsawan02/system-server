@@ -549,7 +549,72 @@ handle() {
         GET)
             case "$REQ_PATH" in
                 /healthz|/health) send_json 200 '{"status":"ok","name":"system-server","version":"shell-1.0.0"}';;
-                /) send_json 200 '{"name":"system-server","version":"shell-1.0.0","auth_required":true,"endpoints":["GET /healthz","POST /exec","POST /run","GET /files/list","GET /files/read","POST /files/write","GET /repo/status","POST /repo/sync","GET /repo/projects","POST /repo/run"]}';;
+                /)
+                    local html
+                    html="$(cat <<'HTMLEOF'
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>System Server Status</title>
+<style>
+body{font-family:sans-serif;padding:1rem;max-width:640px}
+h1{font-size:1.25rem;margin-bottom:0.5rem}
+table{border-collapse:collapse;width:100%;margin-bottom:1rem}
+td,th{border:1px solid #ccc;padding:0.4rem;text-align:left}
+th{background:#f4f4f4;width:40%}
+button{padding:0.6rem 1.2rem;font-size:1rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:4px}
+button:hover{background:#1d4ed8}
+button:disabled{opacity:0.6;cursor:not-allowed}
+#result{margin-top:1rem;padding:0.8rem;background:#f0f0f0;border-radius:4px;white-space:pre-wrap;font-family:monospace;font-size:0.9rem;display:none}
+.auth-note{font-size:0.85rem;color:#666;margin-bottom:1rem}
+</style>
+</head>
+<body>
+<h1>System Server</h1>
+<p class="auth-note">Token: <code>TOKEN_PLACEHOLDER</code></p>
+<table>
+<tr><th>Nama</th><td>system-server</td></tr>
+<tr><th>Versi</th><td>shell-1.0.0</td></tr>
+<tr><th>Port</th><td>PORT_PLACEHOLDER</td></tr>
+<tr><th>Workspace</th><td>WORKSPACE_PLACEHOLDER</td></tr>
+<tr><th>Toolchain</th><td>TOOLCHAIN_PLACEHOLDER</td></tr>
+</table>
+<button id="syncBtn">Sinkronkan Repo Sekarang</button>
+<div id="result"></div>
+<script>
+const token = "TOKEN_PLACEHOLDER";
+document.getElementById("syncBtn").onclick = async () => {
+  const btn = document.getElementById("syncBtn");
+  const res = document.getElementById("result");
+  btn.disabled = true;
+  res.style.display = "block";
+  res.textContent = "Mengirim sinkronisasi...";
+  try {
+    const r = await fetch("/repo/sync", {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({})
+    });
+    res.textContent = "HTTP " + r.status + "\n" + await r.text();
+  } catch (e) {
+    res.textContent = "Gagal: " + e.message;
+  }
+  btn.disabled = false;
+};
+</script>
+</body>
+</html>
+HTMLEOF
+                    )"
+                    html="${html//TOKEN_PLACEHOLDER/$at}"
+                    html="${html//PORT_PLACEHOLDER/$PORT}"
+                    html="${html//WORKSPACE_PLACEHOLDER/$WORKSPACE_DIR}"
+                    html="${html//TOOLCHAIN_PLACEHOLDER/$TOOLCHAIN_DIR}"
+                    send_response 200 "text/html" "$html";;
                 /info)
                     local rt="{"; local first=1 n
                     for n in python node go pip; do runtime_installed "$n" && { [ $first -eq 1 ] && first=0 || rt="${rt},"; rt="${rt}\"$n\":true"; }; done
