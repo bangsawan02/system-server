@@ -65,6 +65,11 @@ services:
       SYNC_REPO_ON_START: "${SYNC_REPO_ON_START:-1}"
       REPO_SYNC_INTERVAL_SECONDS: "${REPO_SYNC_INTERVAL_SECONDS:-0}"
       REPO_INSTALL_DEPS: "${REPO_INSTALL_DEPS:-1}"
+      # Auto-install runtime on-demand (Node.js, Go, Rust, pip)
+      RUNTIME_AUTO_INSTALL: "${RUNTIME_AUTO_INSTALL:-1}"
+      TOOLCHAIN_DIR: "/data/toolchains"
+      NODE_VERSION: "${NODE_VERSION:-22}"
+      GO_VERSION: "${GO_VERSION:-1.23}"
 
     volumes:
       - ./workspace-data:/workspace

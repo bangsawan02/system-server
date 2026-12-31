@@ -39,6 +39,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import threading
@@ -58,6 +59,7 @@ TERMINALS = {}
 TERMINALS_LOCK = threading.Lock()
 MANAGED_PROCESSES = {}
 MANAGED_PROCESSES_LOCK = threading.Lock()
+RUNTIME_INSTALL_LOCK = threading.Lock()
 
 
 # --------------------------------------------------------------------------
@@ -124,6 +126,24 @@ def system_repo_branch():
 
 def repo_install_deps_default():
     return env_bool("REPO_INSTALL_DEPS", True)
+
+
+def runtime_auto_install():
+    return env_bool("RUNTIME_AUTO_INSTALL", True)
+
+
+def toolchain_dir():
+    raw = os.environ.get("TOOLCHAIN_DIR", "/data/toolchains").strip() or "/data/toolchains"
+    try:
+        os.makedirs(raw, exist_ok=True)
+        return raw
+    except OSError:
+        fallback = "/tmp/system-server-toolchains"
+        try:
+            os.makedirs(fallback, exist_ok=True)
+        except OSError:
+            pass
+        return fallback
 
 
 def allowed_roots():
@@ -508,6 +528,7 @@ def system_info():
             "max_output_chars": max_output_chars(),
         },
         "environment": redacted_environ(),
+        "runtimes": detect_runtimes(),
     }
 
 
@@ -566,7 +587,8 @@ def tools_info():
             except Exception as exc:
                 entry["version"] = f"cek gagal: {exc}"
         result[name] = entry
-    return {"tools": result, "count_installed": sum(1 for v in result.values() if v["installed"])}
+    return {"tools": result, "count_installed": sum(1 for v in result.values() if v["installed"]),
+            "runtimes": detect_runtimes()}
 
 
 def list_processes(limit=200):
@@ -684,6 +706,251 @@ def _git_text(args, cwd, timeout=30):
 
 def repo_dir_resolved(raw=None):
     return resolve_path(raw or system_repo_dir())
+
+
+# --------------------------------------------------------------------------
+# Runtime auto-install (Node.js, Go, Rust, pip)
+# Di-cache di TOOLCHAIN_DIR (default /data/toolchains) sehingga
+# hanya di-download sekali per container.
+# --------------------------------------------------------------------------
+
+RUNTIME_LOCK = threading.Lock()
+INSTALLED_RUNTIMES = set()
+
+
+def runtime_installed(name):
+    name = name.lower()
+    if name in INSTALLED_RUNTIMES:
+        return True
+    binary = {"node": "node", "go": "go", "rust": "cargo", "pip": "pip3"}.get(name, name)
+    if shutil.which(binary):
+        INSTALLED_RUNTIMES.add(name)
+        return True
+    return False
+
+
+def ensure_runtime(name, project_dir=None):
+    """Pastikan runtime tersedia di PATH; instal otomatis bila belum dan diizinkan."""
+    name = name.lower()
+    if runtime_installed(name):
+        return True
+    if not runtime_auto_install():
+        return False
+    with RUNTIME_LOCK:
+        if runtime_installed(name):
+            return True
+        ok = False
+        if name == "node":
+            ok = install_node(project_dir)
+        elif name == "go":
+            ok = install_go()
+        elif name == "rust":
+            ok = install_rust()
+        elif name == "pip":
+            ok = ensure_pip()
+        if ok:
+            INSTALLED_RUNTIMES.add(name)
+        return ok
+
+
+def _http_get_text(url, timeout=30):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode("utf-8", errors="replace").strip()
+
+
+def detect_node_version(project_dir=None):
+    v = os.environ.get("NODE_VERSION", "").strip()
+    if v:
+        return v.lstrip("v")
+    if project_dir:
+        nvmrc = os.path.join(project_dir, ".nvmrc")
+        if os.path.isfile(nvmrc):
+            try:
+                return open(nvmrc, encoding="utf-8").read().strip().lstrip("v")
+            except OSError:
+                pass
+        pkg = os.path.join(project_dir, "package.json")
+        if os.path.isfile(pkg):
+            try:
+                data = json.load(open(pkg, encoding="utf-8"))
+                eng = (data.get("engines") or {}).get("node")
+                if eng:
+                    return str(eng).lstrip("v").strip()
+            except (OSError, ValueError):
+                pass
+    return "22"
+
+
+def resolve_node_version(major):
+    try:
+        return _http_get_text(f"https://nodejs.org/dist/latest-v{major}.txt", timeout=30)
+    except Exception:
+        return f"{major}.0.0"
+
+
+def install_node(project_dir=None):
+    major = detect_node_version(project_dir)
+    version = resolve_node_version(major)
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        arch = "x64"
+    elif arch in ("aarch64", "arm64"):
+        arch = "arm64"
+    else:
+        arch = "x64"
+    base = os.path.join(toolchain_dir(), "node", version)
+    bindir = os.path.join(base, "bin")
+    if os.path.isfile(os.path.join(bindir, "node")):
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        INSTALLED_RUNTIMES.add("node")
+        return True
+    url = f"https://nodejs.org/dist/v{version}/node-v{version}-linux-{arch}.tar.xz"
+    tarball = os.path.join(toolchain_dir(), f"node-v{version}-linux-{arch}.tar.xz")
+    try:
+        print(f"[runtime] mengunduh Node.js v{version} ({arch}) ...", flush=True)
+        with urllib.request.urlopen(url, timeout=600) as r, open(tarball, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with tarfile.open(tarball, "r:xz") as tf:
+            tf.extractall(base)
+        extracted = os.path.join(base, f"node-v{version}-linux-{arch}")
+        if os.path.isdir(extracted):
+            for item in os.listdir(extracted):
+                shutil.move(os.path.join(extracted, item), os.path.join(base, item))
+            try:
+                os.rmdir(extracted)
+            except OSError:
+                pass
+        try:
+            os.remove(tarball)
+        except OSError:
+            pass
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        INSTALLED_RUNTIMES.add("node")
+        print(f"[runtime] Node.js v{version} terinstall di {base}", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[runtime] install Node.js gagal: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def detect_go_version(project_dir=None):
+    v = os.environ.get("GO_VERSION", "").strip()
+    if v:
+        return v.lstrip("v")
+    if project_dir:
+        mod = os.path.join(project_dir, "go.mod")
+        if os.path.isfile(mod):
+            try:
+                for line in open(mod, encoding="utf-8"):
+                    line = line.strip()
+                    if line.startswith("go "):
+                        return line.split()[1]
+            except OSError:
+                pass
+    return "1.23"
+
+
+def install_go():
+    version = detect_go_version()
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        arch = "amd64"
+    elif arch in ("aarch64", "arm64"):
+        arch = "arm64"
+    else:
+        arch = "amd64"
+    base = os.path.join(toolchain_dir(), "go", version)
+    bindir = os.path.join(base, "go", "bin")
+    if os.path.isfile(os.path.join(bindir, "go")):
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        INSTALLED_RUNTIMES.add("go")
+        return True
+    url = f"https://go.dev/dl/go{version}.linux-{arch}.tar.gz"
+    tarball = os.path.join(toolchain_dir(), f"go{version}.linux-{arch}.tar.gz")
+    try:
+        print(f"[runtime] mengunduh Go v{version} ({arch}) ...", flush=True)
+        with urllib.request.urlopen(url, timeout=600) as r, open(tarball, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with tarfile.open(tarball, "r:gz") as tf:
+            tf.extractall(base)
+        try:
+            os.remove(tarball)
+        except OSError:
+            pass
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        INSTALLED_RUNTIMES.add("go")
+        print(f"[runtime] Go v{version} terinstall di {base}", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[runtime] install Go gagal: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def install_rust():
+    base = os.path.join(toolchain_dir(), "rust")
+    bindir = os.path.join(base, "bin")
+    if os.path.isfile(os.path.join(bindir, "cargo")):
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        INSTALLED_RUNTIMES.add("rust")
+        return True
+    url = "https://sh.rustup.rs"
+    installer = os.path.join(toolchain_dir(), "rustup-init")
+    try:
+        print("[runtime] mengunduh rustup ...", flush=True)
+        with urllib.request.urlopen(url, timeout=600) as r, open(installer, "wb") as f:
+            shutil.copyfileobj(r, f)
+        os.chmod(installer, 0o755)
+        env = merge_env({"CARGO_HOME": os.path.join(base, "cargo"),
+                         "RUSTUP_HOME": os.path.join(base, "rustup"),
+                         "PATH": bindir + os.pathsep + os.environ.get("PATH", "")})
+        proc = subprocess.run([installer, "-y", "--default-toolchain", "stable", "--profile", "minimal"],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", timeout=900)
+        if proc.returncode != 0:
+            print(f"[runtime] rustup gagal:\n{truncate(proc.stdout or '')}", file=sys.stderr, flush=True)
+            return False
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        INSTALLED_RUNTIMES.add("rust")
+        print("[runtime] Rust terinstall", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[runtime] install Rust gagal: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def ensure_pip():
+    if shutil.which("pip3") or shutil.which("pip"):
+        INSTALLED_RUNTIMES.add("pip")
+        return True
+    try:
+        subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, errors="replace", timeout=120)
+        INSTALLED_RUNTIMES.add("pip")
+        return True
+    except Exception:
+        return False
+
+
+def detect_runtimes():
+    result = {}
+    for name, binary in (("node", "node"), ("go", "go"), ("rust", "cargo"), ("pip", "pip3")):
+        path = shutil.which(binary)
+        result[name] = {
+            "installed": path is not None,
+            "path": path,
+            "version": None,
+        }
+        if path:
+            try:
+                argv = {"rust": ["cargo", "--version"]}.get(name, [binary, "--version"])
+                proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, errors="replace", timeout=10)
+                out = (proc.stdout or "").strip().splitlines()
+                result[name]["version"] = out[0] if out else None
+            except Exception:
+                pass
+    return result
 
 
 def repo_status_info(raw_dir=None):
@@ -1783,6 +2050,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_repo_run(self, body):
         project = resolve_project(body.get("project") or body.get("path") or body.get("name"))
+        # Auto-install runtime sesuai jenis project (Node, Go, Rust, pip)
+        if runtime_auto_install():
+            for t in project.get("types", []):
+                ensure_runtime(t, project["path"])
         explicit = body.get("command", body.get("cmd"))
         if explicit is not None and explicit != "":
             if isinstance(explicit, list):
