@@ -2,7 +2,10 @@
 
 Project terpisah yang menjalankan **system server** ditulis dalam **shell murni**
 (tanpa Python sebagai inti). Dockerfile memasang Python 3, pip, dan Node.js
-sebagai runtime bawaan agar project siap dijalankan. Go, Rust, serta versi
+sebagai runtime bawaan agar project siap dijalankan. Binary OpenCode **tidak**
+ada di image — ia disimpan di project gateway eksternal (`projects/gateway/opencode/opencode`
+di dalam repo hasil sync) dan dijalankan entrypoint dari sana; gateway itu pula
+yang memasangnya di rute `/oc` pada port `5055`. Go, Rust, serta versi
 Node.js khusus tetap di-unduh & di-instal otomatis saat dibutuhkan, lalu
 di-cache di `/data/toolchains` (volume `/data`).
 
@@ -49,9 +52,35 @@ docker compose exec system-server cat /data/server-token
 
 Server jalan di `http://localhost:8000/` — butuh header
 `Authorization: Bearer <SERVER_TOKEN>` untuk semua endpoint kecuali `/healthz`.
-Gateway project yang listen pada `0.0.0.0:5055` dapat diakses dari host melalui
-`http://localhost:5055`. Port gateway hanya di-bind ke loopback; gunakan reverse
-proxy untuk akses melalui domain.
+OpenCode tersedia di `http://localhost:4096/`; binary resmi menyajikan UI dari
+root, bukan subpath `/oc`. Login dengan username
+`opencode` dan password yang sama dengan `SERVER_TOKEN` (atau isi
+`data/server-token` bila token dibuat otomatis). Gateway project yang listen
+`0.0.0.0:5055` tetap dapat diakses dari host pada `http://localhost:5055`.
+Kedua port hanya di-bind ke loopback; gunakan reverse proxy untuk akses melalui
+domain.
+
+Binary OpenCode disimpan di repo yang di-sync system server, bukan di image
+Docker. Taruh binary resminya (sesuai arsitektur container) di:
+
+```
+workspace-data/system-server-repo/projects/gateway/opencode/opencode
+```
+
+di host, yaitu `/workspace/system-server-repo/projects/gateway/opencode/opencode`
+di container. Entrypoint menjalankannya dari path itu (`OPENCODE_BIN` di `.env` bisa
+mengoverride); kalau tidak ada, container gagal start dengan pesan jelas.
+Folder `projects/gateway/` di dalam repo sengaja dikecualikan dari `git clean` saat
+sync paksa (`force`), jadi binary tidak terhapus — tapi ia juga **tidak**
+di-commit ke git (file untracked di clone repo). Konfigurasi dan data OpenCode
+tetap disimpan di `data/opencode` agar tetap ada setelah container dibuat ulang.
+
+Project gateway eksternal itu (`projects/gateway/main.py`, stdlib saja) juga
+yang memasang OpenCode di rute **`/oc`** pada port `5055`: ia men-strip prefix
+`/oc` lalu meneruskan request ke upstream `:4096`, termasuk path absolut
+bawaan UI (`/_assets/*`, `/api/*`, stream event, WebSocket). Jadi OpenCode
+bisa dibuka dari satu pintu gateway di `http://localhost:5055/oc/` maupun
+langsung di `http://localhost:4096/`.
 
 ## System server ini bisa ngapain aja?
 

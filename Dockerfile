@@ -6,6 +6,11 @@
 # Go, Rust, compiler, dan toolchain tambahan tidak dipasang saat build; runtime
 # yang didukung dipasang otomatis ketika project membutuhkannya.
 #
+# Binary OpenCode TIDAK dipasang di image: binary-nya disimpan di project
+# gateway eksternal di repo hasil sync, yaitu
+# $SYSTEM_REPO_DIR/projects/gateway/opencode/opencode (di volume /workspace),
+# dan dijalankan oleh entrypoint.sh dari path tersebut.
+#
 # Build args:
 #   NODE_MAJOR: versi Node.js bawaan (default 22)
 # ============================================================================
@@ -57,7 +62,7 @@ RUN chmod +x /entrypoint.sh /app/system-server.sh /app/repo-sync.sh \
     && touch /workspace/.keep
 
 VOLUME ["/workspace", "/data"]
-EXPOSE 8000 22
+EXPOSE 8000 22 4096
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/healthz" || exit 1

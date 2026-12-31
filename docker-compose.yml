@@ -17,7 +17,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: system-server:latest
+    image: "${SYSTEM_SERVER_IMAGE:-system-server:latest}"
     container_name: system-server
 
     # --- MAKSIMAL: semua kemampuan host -------------------------------------
@@ -33,6 +33,7 @@ services:
       - "${HOST_PORT:-8000}:8000"     # HTTP API system server
       - "${SSH_PORT:-2222}:22"        # SSH (openssh bawaan)
       - "127.0.0.1:5055:5055"         # Gateway project (bind aplikasi ke 0.0.0.0:5055)
+      - "127.0.0.1:4096:4096"         # OpenCode v2.5.1 (web UI dan API)
 
     environment:
       SERVER_TOKEN: "${SERVER_TOKEN:-}"
@@ -54,6 +55,8 @@ services:
       GO_VERSION: "${GO_VERSION:-1.23}"
       # Opsional: token GitHub untuk mengakses repo privat; tidak disimpan ke remote git.
       GH_TOKEN: "${GH_TOKEN:-}"
+      # Path binary OpenCode di project gateway (default: $SYSTEM_REPO_DIR/projects/gateway/opencode/opencode).
+      OPENCODE_BIN: "${OPENCODE_BIN:-}"
 
     volumes:
       - ./workspace-data:/workspace

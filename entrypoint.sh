@@ -71,7 +71,54 @@ else
   echo "[entrypoint] START_SSHD=0 — SSH dimatikan"
 fi
 
-# --- 4) Docker-in-Docker (butuh --privileged) -------------------------------
+# --- 4) OpenCode -------------------------------------------------------------
+if [ -z "${SERVER_TOKEN:-}" ]; then
+  echo "[entrypoint] ERROR: SERVER_TOKEN diperlukan untuk autentikasi OpenCode" >&2
+  exit 1
+fi
+
+# Binary OpenCode disimpan di project gateway eksternal di repo hasil sync
+# ($SYSTEM_REPO_DIR/projects/gateway/opencode/), bukan di image. Taruh binary
+# resminya di sana, misal:
+#   curl -fsSL https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz | tar -xz -C "$SYSTEM_REPO_DIR/projects/gateway/opencode"
+OPENCODE_BIN="${OPENCODE_BIN:-$SYSTEM_REPO_DIR/projects/gateway/opencode/opencode}"
+if [ ! -x "$OPENCODE_BIN" ]; then
+  echo "[entrypoint] ERROR: binary OpenCode tidak ditemukan/di repo: $OPENCODE_BIN" >&2
+  exit 1
+fi
+
+mkdir -p /data/opencode
+echo "[entrypoint] Menyalakan OpenCode dari repo ($OPENCODE_BIN) di port internal 4096 ..."
+HOME=/data/opencode \
+XDG_CONFIG_HOME=/data/opencode/config \
+XDG_DATA_HOME=/data/opencode/data \
+XDG_CACHE_HOME=/data/opencode/cache \
+OPENCODE_SERVER_PASSWORD="$SERVER_TOKEN" \
+  "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
+  >/proc/1/fd/1 2>&1 &
+OPENCODE_PID=$!
+
+opencode_ready=0
+for i in $(seq 1 30); do
+  if ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
+    echo "[entrypoint] ERROR: OpenCode berhenti saat startup" >&2
+    exit 1
+  fi
+  if curl -fsS --max-time 2 -u "opencode:${SERVER_TOKEN}" \
+      http://127.0.0.1:4096/api/info -o /dev/null 2>/dev/null; then
+    opencode_ready=1
+    break
+  fi
+  sleep 1
+done
+
+if [ "$opencode_ready" != "1" ]; then
+  echo "[entrypoint] ERROR: OpenCode tidak siap dalam 30 detik" >&2
+  exit 1
+fi
+echo "[entrypoint] OpenCode siap; akses melalui http://localhost:4096/"
+
+# --- 5) Docker-in-Docker (butuh --privileged) -------------------------------
 if [ "${START_DOCKERD:-0}" = "1" ]; then
   if docker info >/dev/null 2>&1; then
     echo "[entrypoint] Docker sudah bisa diakses"
@@ -91,7 +138,7 @@ if [ "${START_DOCKERD:-0}" = "1" ]; then
   fi
 fi
 
-# --- 5) Jalankan system-server.sh lewat socat -------------------------------
+# --- 6) Jalankan system-server.sh lewat socat -------------------------------
 echo "[entrypoint] exec system-server.sh via socat di port ${PORT:-8000}"
 exec socat "TCP-LISTEN:${PORT:-8000},bind=${HOST:-0.0.0.0},fork,reuseaddr" \
     EXEC:/app/system-server.sh

@@ -62,7 +62,9 @@ repo_sync_repository() {
                 rm -f "$log_file"
                 return 1
             }
-            repo_sync_git -C "$SYSTEM_REPO_DIR" clean -fd >"$log_file" 2>&1 || {
+            # -e projects/gateway: project gateway eksternal + binary OpenCode
+            # di dalamnya tidak ikut dihapus clean
+            repo_sync_git -C "$SYSTEM_REPO_DIR" clean -fd -e projects/gateway >"$log_file" 2>&1 || {
                 REPO_SYNC_ERROR="gagal membersihkan repo"
                 rm -f "$log_file"
                 return 1
