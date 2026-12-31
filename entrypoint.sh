@@ -122,6 +122,15 @@ start_opencode() {
   return 1
 }
 
+# Pastikan binary OpenCode tersedia (unduh otomatis bila belum ada).
+if [ -n "${SYSTEM_REPO_DIR:-}" ] && [ -f "$SYSTEM_REPO_DIR/projects/gateway/main.py" ]; then
+  if [ ! -x "$OPENCODE_BIN" ]; then
+    echo "[entrypoint] binary OpenCode belum ada, mencoba unduh via projects/gateway/main.py ..."
+    python3 "$SYSTEM_REPO_DIR/projects/gateway/main.py" --download-opencode 2>/dev/null || \
+      echo "[entrypoint] PERINGATAN: unduhan OpenCode otomatis gagal, Anda dapat pasang manual di $OPENCODE_BIN" >&2
+  fi
+fi
+
 if [ ! -x "$OPENCODE_BIN" ]; then
   echo "[entrypoint] PERINGATAN: binary OpenCode tidak ditemukan: $OPENCODE_BIN — OpenCode dilewati, API tetap dijalankan" >&2
 elif [ -z "$OPENCODE_PASSWORD" ]; then

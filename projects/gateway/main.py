@@ -22,11 +22,17 @@ Auth OpenCode diteruskan apa adanya (login Basic `opencode` di browser).
 """
 
 import http.client
+import io
 import json
 import os
+import platform
+import shutil
 import socket
+import stat
 import sys
+import tarfile
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -41,6 +47,100 @@ except ValueError:
     MAX_BODY = 64 * 1024 * 1024
 if MAX_BODY < 0:
     MAX_BODY = 64 * 1024 * 1024
+
+# --- OpenCode binary auto-download -----------------------------------------
+OPENCODE_VERSION = os.environ.get("OPENCODE_VERSION", "v2.5.1")
+GATEWAY_DIR = os.path.dirname(os.path.abspath(__file__))
+OPENCODE_BIN_DEFAULT = os.path.join(GATEWAY_DIR, "opencode", "opencode")
+OPENCODE_BIN = os.environ.get("OPENCODE_BIN", OPENCODE_BIN_DEFAULT)
+
+
+def _arch() -> str:
+    a = platform.machine().lower()
+    if a in ("x86_64", "amd64"):
+        return "x64"
+    if a in ("aarch64", "arm64"):
+        return "arm64"
+    raise RuntimeError(f"arsitektur tidak didukung untuk OpenCode: {a}")
+
+
+def download_opencode(force: bool = False) -> str:
+    """Unduh binary OpenCode dari GitHub Release bila belum ada.
+
+    Mengembalikan path ke binary yang siap dieksekusi.
+    """
+    if not force and os.path.isfile(OPENCODE_BIN) and os.access(OPENCODE_BIN, os.X_OK):
+        return OPENCODE_BIN
+
+    arch = _arch()
+    tarball = f"opencode-linux-{arch}.tar.gz"
+    url = f"https://github.com/anomalyco/opencode/releases/download/{OPENCODE_VERSION}/{tarball}"
+
+    bin_dir = os.path.dirname(OPENCODE_BIN)
+    os.makedirs(bin_dir, exist_ok=True)
+
+    print(f"[gateway] mengunduh OpenCode {OPENCODE_VERSION} ({arch}) dari {url}", flush=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "system-server-gateway"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"unduhan gagal: HTTP {resp.status}")
+        data = resp.read()
+
+    # Ekstrak tarball ke direktori tujuan.
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        # Ekstrak hanya file biasa (hindari path traversal dari sumber tidak tepercaya).
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            member.name = os.path.basename(member.name)
+            if not member.name:
+                continue
+            tar.extract(member, bin_dir)
+
+    # Cari binary hasil ekstraksi dan pindahkan/rename ke OPENCODE_BIN.
+    found = None
+    for root, _dirs, files in os.walk(bin_dir):
+        for name in files:
+            fpath = os.path.join(root, name)
+            if fpath == OPENCODE_BIN:
+                continue
+            try:
+                st = os.stat(fpath)
+                if st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+                    found = fpath
+                    break
+            except OSError:
+                continue
+        if found:
+            break
+
+    if not found:
+        # Fallback: asumsi binary ada langsung di root hasil ekstraksi dengan nama 'opencode'.
+        cand = os.path.join(bin_dir, "opencode")
+        if os.path.isfile(cand):
+            found = cand
+
+    if not found:
+        raise RuntimeError("binary OpenCode tidak ditemukan dalam tarball")
+
+    if found != OPENCODE_BIN:
+        shutil.move(found, OPENCODE_BIN)
+
+    # Bersihkan sisa folder ekstraksi (kecuali target).
+    for item in os.listdir(bin_dir):
+        ipath = os.path.join(bin_dir, item)
+        if ipath != OPENCODE_BIN:
+            if os.path.isdir(ipath):
+                shutil.rmtree(ipath, ignore_errors=True)
+            else:
+                try:
+                    os.remove(ipath)
+                except OSError:
+                    pass
+
+    os.chmod(OPENCODE_BIN, 0o755)
+    print(f"[gateway] binary OpenCode siap: {OPENCODE_BIN}", flush=True)
+    return OPENCODE_BIN
 
 
 class BadRequest(Exception):
@@ -346,6 +446,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Jika dipanggil dengan --download-opencode: hanya unduh binary lalu keluar.
+    if "--download-opencode" in sys.argv:
+        download_opencode(force="--force" in sys.argv)
+        return
+
+    # Pastikan binary OpenCode tersedia sebelum gateway dijalankan.
+    try:
+        download_opencode()
+    except Exception as exc:  # tidak boleh crash gateway karena binary
+        print(f"[gateway] PERINGATAN: tidak dapat menyiapkan binary OpenCode: {exc}", flush=True)
+
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
     print(f"[gateway] listen http://{HOST}:{PORT}/ -> /oc/ ke upstream {UPSTREAM.geturl()}",
