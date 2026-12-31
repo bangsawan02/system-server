@@ -73,8 +73,20 @@ def _gateway_path(raw_path, headers):
             matched = path == prefix or path.startswith(prefix + "/")
         if matched:
             break
-    if not matched and "oc=1" in (headers.get("Cookie") or "") and not _is_system_path(path):
-        matched = True
+    if not matched and "oc=1" in (headers.get("Cookie") or ""):
+        # Cookie OpenCode menang, kecuali path API system-server eksplisit
+        # atau request membawa token system-server (Bearer/X-Access-Token/token=).
+        _auth = headers.get("Authorization") or headers.get("X-Access-Token") or ""
+        _tok = False
+        for _part in (parsed.query or "").split("&"):
+            if _part.startswith(("token=", "access_token=")):
+                _tok = True
+        if path.startswith(("/files/", "/repo/")) or path in ("/exec", "/run", "/info", "/tools"):
+            matched = False
+        elif _auth or _tok:
+            matched = False
+        else:
+            matched = True
     if not matched:
         referer = urlsplit(headers.get("Referer", ""))
         matched = referer.path == "/oc" or referer.path.startswith("/oc/")
