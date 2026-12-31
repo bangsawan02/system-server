@@ -188,41 +188,6 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return
 
-        ctype = (resp.getheader("Content-Type") or "")
-        if self.command != "HEAD" and "text/html" in ctype.lower():
-            try:
-                raw = resp.read()
-            except (OSError, http.client.HTTPException):
-                raw = b""
-            _enc = (resp.getheader("Content-Encoding") or "").lower()
-            try:
-                if "gzip" in _enc:
-                    raw = gzip.decompress(raw)
-                elif "deflate" in _enc:
-                    raw = zlib.decompress(raw)
-            except Exception:
-                pass
-            inject = (b"<script>try{var p=location.pathname;"
-                      b"if(p==='/oc'||p.indexOf('/oc/')===0){history.replaceState(null,'',p.slice(3)+location.search+location.hash||'/')}"
-                      b"document.cookie='oc=1;path=/;max-age=604800'}catch(e){}</script>")
-            if re.search(br"<head[^>]*>", raw, re.I):
-                raw = re.sub(br"<head[^>]*>", lambda m: m.group(0) + inject, raw, count=1, flags=re.I)
-            else:
-                raw = inject + raw
-            self.send_response_only(resp.status, resp.reason)
-            for key, value in resp.getheaders():
-                if key.lower() in RESP_DROP or key.lower() in ("content-length", "set-cookie", "content-encoding"):
-                    continue
-                self.send_header(key, value)
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Set-Cookie", "oc=1; path=/; max-age=604800")
-            self.end_headers()
-            if raw:
-                self.wfile.write(raw)
-            self.wfile.flush()
-            conn.close()
-            return
-
         try:
             self.send_response_only(resp.status, resp.reason)
             has_length = False
@@ -306,7 +271,24 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             upstream.close()
 
+    def _redirect_oc(self, parsed):
+        pth = parsed.path or "/"
+        rest = pth[3:] if pth.startswith("/oc") else pth
+        if not rest.startswith("/"):
+            rest = "/" + rest
+        target = rest + (("?" + parsed.query) if parsed.query else "")
+        self.send_response(302)
+        self.send_header("Location", target)
+        self.send_header("Set-Cookie", "oc=1; path=/; max-age=604800")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _handle(self):
+        _parsed = urlsplit(self.path)
+        _pth = _parsed.path or "/"
+        if _pth == "/oc" or _pth.startswith("/oc/"):
+            self._redirect_oc(_parsed)
+            return
         if _gateway_path(self.path, self.headers):
             parsed = urlsplit(self.path)
             pth = parsed.path or "/"
