@@ -32,9 +32,23 @@ from urllib.parse import urlsplit
 
 UPSTREAM = urlsplit(os.environ.get("OPENCODE_UPSTREAM", "http://127.0.0.1:4096"))
 UP_HOST = UPSTREAM.hostname or "127.0.0.1"
-UP_PORT = UPSTREAM.port or 4096
+UP_PORT = UPSTREAM.port or (443 if UPSTREAM.scheme == "https" else 4096)
 HOST = os.environ.get("GATEWAY_HOST", "0.0.0.0")
 PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
+try:
+    MAX_BODY = int(os.environ.get("GATEWAY_MAX_BODY_MB", "64")) * 1024 * 1024
+except ValueError:
+    MAX_BODY = 64 * 1024 * 1024
+if MAX_BODY < 0:
+    MAX_BODY = 64 * 1024 * 1024
+
+
+class BadRequest(Exception):
+    pass
+
+
+class PayloadTooLarge(Exception):
+    pass
 
 # Path absolut bawaan UI OpenCode yang selalu diteruskan ke upstream.
 UPSTREAM_PREFIXES = (
@@ -81,10 +95,19 @@ class Handler(BaseHTTPRequestHandler):
             return "proxy", "/" + query
         if path.startswith("/oc/"):
             return "proxy", path[len("/oc"):] + query
-        if path.startswith(UPSTREAM_PREFIXES):
-            return "proxy", path + query
-        referer = urlsplit(self.headers.get("Referer", "")).path
-        if referer == "/oc" or referer.startswith("/oc/"):
+        for prefix in UPSTREAM_PREFIXES:
+            if prefix.endswith("/"):
+                matched = path.startswith(prefix)
+            else:
+                matched = path == prefix or path.startswith(prefix + "/")
+            if matched:
+                return "proxy", path + query
+        referer = urlsplit(self.headers.get("Referer", ""))
+        if (
+            referer.path == "/oc" or referer.path.startswith("/oc/")
+        ) and (
+            not referer.netloc or referer.netloc == self.headers.get("Host", "")
+        ):
             return "proxy", path + query
         return None, path + query
 
@@ -106,25 +129,59 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(INDEX_HTML)
 
     # -- body request ---------------------------------------------------------
+    def _read_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.rfile.read(n - len(data))
+            if not chunk:
+                raise BadRequest("body terpotong sebelum selesai")
+            data += chunk
+        return data
+
     def _read_body(self):
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             data = b""
+            blanks = 0
             while True:
-                line = self.rfile.readline(65536).strip()
+                raw = self.rfile.readline(65536)
+                if not raw:
+                    raise BadRequest("chunked body terpotong")
+                line = raw.strip()
                 if not line:
+                    blanks += 1
+                    if blanks > 10:
+                        raise BadRequest("chunked body tidak valid")
                     continue
-                size = int(line.split(b";")[0], 16)
+                blanks = 0
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    raise BadRequest("ukuran chunk tidak valid")
+                if size < 0:
+                    raise BadRequest("ukuran chunk tidak valid")
                 if size == 0:
                     while True:
                         trailer = self.rfile.readline(65536)
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
-                data += self.rfile.read(size)
-                self.rfile.read(2)  # CRLF setelah chunk
+                if len(data) + size > MAX_BODY:
+                    raise PayloadTooLarge("body melebihi batas gateway")
+                data += self._read_exact(size)
+                self._read_exact(2)  # CRLF setelah chunk
             return data
-        length = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(length) if length > 0 else b""
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return b""
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise BadRequest("Content-Length tidak valid")
+        if length < 0:
+            raise BadRequest("Content-Length tidak valid")
+        if length > MAX_BODY:
+            raise PayloadTooLarge("body melebihi batas gateway")
+        return self._read_exact(length) if length > 0 else b""
 
     # -- websocket / upgrade: tunnel socket mentah ----------------------------
     def _is_upgrade(self):
@@ -132,24 +189,18 @@ class Handler(BaseHTTPRequestHandler):
         return "upgrade" in conn and bool(self.headers.get("Upgrade"))
 
     def _tunnel(self, target):
+        if UPSTREAM.scheme == "https":
+            self._send_json(502, {"error": "websocket proxy ke upstream https tidak didukung gateway"})
+            return
         upstream = socket.create_connection((UP_HOST, UP_PORT), timeout=30)
         try:
+            # Timeout hanya untuk connect; setelah tersambung, tunnel bisa idle lama.
+            upstream.settimeout(None)
             lines = [f"{self.command} {target} HTTP/1.1", f"Host: {UP_HOST}:{UP_PORT}"]
             for key, value in self.headers.items():
                 if key.lower() != "host":
                     lines.append(f"{key}: {value}")
             upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1"))
-
-            resp = b""
-            while b"\r\n\r\n" not in resp:
-                chunk = upstream.recv(4096)
-                if not chunk or len(resp) > 65536:
-                    break
-                resp += chunk
-            if resp:
-                self.connection.sendall(resp)
-            if b" 101" not in resp.split(b"\r\n", 1)[0]:
-                return
 
             def pump(src, dst):
                 try:
@@ -165,6 +216,19 @@ class Handler(BaseHTTPRequestHandler):
                         dst.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
+
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                chunk = upstream.recv(4096)
+                if not chunk or len(resp) > 65536:
+                    break
+                resp += chunk
+            if resp:
+                self.connection.sendall(resp)
+            if b" 101" not in resp.split(b"\r\n", 1)[0]:
+                # Bukan upgrade (mis. 401 dari upstream): teruskan sisa respons sampai EOF.
+                pump(upstream, self.connection)
+                return
 
             back = threading.Thread(target=pump, args=(self.connection, upstream), daemon=True)
             back.start()
@@ -183,17 +247,38 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # koneksi sudah terlanjur dipegang tunnel
             return
 
-        body = self._read_body()
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in REQ_DROP}
-        if body or self.command in ("POST", "PUT", "PATCH"):
-            headers["Content-Length"] = str(len(body))
-
-        conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=None)
         try:
-            conn.request(self.command, target,
-                         body=body if body else None, headers=headers)
+            body = self._read_body()
+        except PayloadTooLarge:
+            self.close_connection = True
+            self._send_json(413, {"error": "body melebihi batas gateway"})
+            return
+        except BadRequest as exc:
+            self.close_connection = True
+            self._send_json(400, {"error": str(exc)})
+            return
+        headers = [(k, v) for k, v in self.headers.items() if k.lower() not in REQ_DROP]
+        if body or self.command in ("POST", "PUT", "PATCH"):
+            headers.append(("Content-Length", str(len(body))))
+
+        conn_cls = (
+            http.client.HTTPSConnection
+            if UPSTREAM.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = conn_cls(UP_HOST, UP_PORT, timeout=30)
+        try:
+            # putheader manual agar header duplikat (mis. Cookie) tidak collapse seperti dict.
+            conn.putrequest(self.command, target, skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", f"{UP_HOST}:{UP_PORT}")
+            for key, value in headers:
+                conn.putheader(key, value)
+            conn.endheaders(body if body else None)
             resp = conn.getresponse()
-        except OSError as exc:
+            # Timeout hanya untuk connect/request; streaming (mis. SSE) boleh idle lama.
+            if conn.sock is not None:
+                conn.sock.settimeout(None)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             self._send_json(502, {"error": f"upstream OpenCode tidak terjangkau: {exc}"})
             conn.close()
             return

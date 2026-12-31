@@ -5,7 +5,7 @@ Project terpisah yang menjalankan **system server** ditulis dalam **shell murni*
 sebagai runtime bawaan agar project siap dijalankan. Binary OpenCode **tidak**
 ada di image — ia disimpan di project gateway eksternal (`projects/gateway/opencode/opencode`
 di dalam repo hasil sync) dan dijalankan entrypoint dari sana; gateway itu pula
-yang memasangnya di rute `/oc` pada port `5055`. Go, Rust, serta versi
+yang memasangnya di rute `/oc` pada port `5055`. Go serta versi
 Node.js khusus tetap di-unduh & di-instal otomatis saat dibutuhkan, lalu
 di-cache di `/data/toolchains` (volume `/data`).
 
@@ -17,10 +17,10 @@ di-cache di `/data/toolchains` (volume `/data`).
 
 ```
 system-server/
-├── Dockerfile               # image: bash, git, curl, ssh, build-essential, Python, dan Node.js bawaan
+├── Dockerfile               # image: bash, git, curl, ssh, Python, dan Node.js bawaan
 ├── docker-compose.yml       # jalan maksimal: privileged, cap ALL, runtime on-demand
 ├── docker-compose.host.yml  # override opsional: network_mode host
-├── entrypoint.sh            # generate token, nyalakan sshd/dockerd (opsional), lalu system-server.sh via socat
+├── entrypoint.sh            # generate token, nyalakan sshd (opsional), lalu system-server.sh via socat
 ├── system-server.sh         # KODE SERVER (shell murni, satu proses per koneksi HTTP via socat)
 ├── .env.example             # contoh konfigurasi
 ├── .dockerignore
@@ -57,8 +57,9 @@ root, bukan subpath `/oc`. Login dengan username
 `opencode` dan password yang sama dengan `SERVER_TOKEN` (atau isi
 `data/server-token` bila token dibuat otomatis). Gateway project yang listen
 `0.0.0.0:5055` tetap dapat diakses dari host pada `http://localhost:5055`.
-Kedua port hanya di-bind ke loopback; gunakan reverse proxy untuk akses melalui
-domain.
+Port OpenCode (4096) dan gateway (5055) selalu di-bind ke loopback, begitu juga
+API/SSH secara default (atur lewat `BIND_ADDRESS` di `.env`); gunakan reverse
+proxy untuk akses melalui domain.
 
 Binary OpenCode disimpan di repo yang di-sync system server, bukan di image
 Docker. Taruh binary resminya (sesuai arsitektur container) di:
@@ -97,7 +98,7 @@ langsung di `http://localhost:4096/`.
 | Dashboard browser | `GET /` (Accept: text/html) |
 
 Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
-`jq`, `tar`, Python 3, pip, dan Node.js. Compiler, Go, Rust, serta toolchain
+`jq`, `tar`, Python 3, pip, dan Node.js. Compiler, Go, serta toolchain
 lain tidak dipasang saat build image; pasang hanya bila project membutuhkannya.
 
 ## Auto-install runtime (on-demand)
@@ -111,7 +112,6 @@ server otomatis mengunduh & memasangnya bila konfigurasi mengizinkan:
 | Python | `apt-get install python3` | sistem (apt) |
 | Node.js | `nodejs.org` (tarball resmi) | `/data/toolchains/node/<ver>/` |
 | Go | `go.dev` (tarball resmi) | `/data/toolchains/go/<ver>/` |
-| Rust | `rustup.rs` | `/data/toolchains/rust/` |
 
 Versi default diatur lewat `NODE_VERSION` (default `22`) dan `GO_VERSION`
 (default `1.23`) di `.env`. Versi spesifik bisa ditentukan lewat `.nvmrc`,
@@ -147,10 +147,11 @@ Folder project dikenali dari penanda berikut:
 
 | Jenis folder | Penanda | Perintah jalan default |
 |---|---|---|
-| Python | `requirements.txt` / `pyproject.toml` / `*.py` | install `requirements.txt` ke `.venv`, lalu jalankan entry Python |
-| Node | `package.json` | `npm install` + `npm start` |
-| Shell / SSH | `*.sh` | `bash <script>` |
-| Go / Rust | `go.mod` / `Cargo.toml` | `go run .` / `cargo run` |
+| Python | `requirements.txt` / `pyproject.toml` / `*.py` | install `requirements.txt` (atau project `pyproject.toml`) ke `.venv`, lalu jalankan entry Python |
+| Node | `package.json` | `npm install` + `npm start` (fallback tanpa script start: `node <entry>`) |
+| Shell / SSH | `*.sh` | `bash <entry dikenal / satu-satunya .sh>` |
+| Go | `go.mod` | `go run .` |
+| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (butuh docker CLI di container) |
 
 ```bash
 TOKEN=token-kamu; BASE=http://localhost:8000
@@ -187,11 +188,10 @@ system-server/
 - SSH key: taruh public key di `data/authorized_keys` sebelum container start.
 - Matikan SSH dengan `START_SSHD=0` di `.env`.
 
-## Docker di dalam container (Docker-in-Docker)
+## Docker host dari dalam container
 
-1. **Pakai Docker host** — aktifkan mount socket di `docker-compose.yml`:
-   `- /var/run/docker.sock:/var/run/docker.sock`
-2. **Docker-in-Docker sendiri** — set `START_DOCKERD=1` di `.env` (butuh `privileged`).
+**Pakai Docker host** — aktifkan mount socket di `docker-compose.yml`:
+`- /var/run/docker.sock:/var/run/docker.sock`
 
 ## Konfigurasi penting (.env)
 
@@ -199,8 +199,8 @@ system-server/
 |---|---|---|
 | `SERVER_TOKEN` | (kosong = dibuat ke `data/server-token`) | Token API & password SSH root |
 | `HOST_PORT` / `SSH_PORT` | `8000` / `2222` | Port di host |
+| `BIND_ADDRESS` | `127.0.0.1` | Interface host untuk port API & SSH |
 | `START_SSHD` | `1` | Nyalakan SSH server |
-| `START_DOCKERD` | `0` | Nyalakan dockerd di dalam container (DinD) |
 | `ALLOW_NO_AUTH` | `0` | **Tanpa token sama sekali — berbahaya** |
 | `ALLOWED_ROOTS` | kosong = `/` | Batasi path file API |
 | `MAX_BODY_MB` | `64` | Batas ukuran request |
@@ -208,11 +208,14 @@ system-server/
 | `TOOLCHAIN_DIR` | `/data/toolchains` | Cache runtime yang diunduh |
 | `NODE_VERSION` / `GO_VERSION` | `22` / `1.23` | Versi default runtime |
 | `GH_TOKEN` | (kosong) | Token GitHub opsional untuk repo privat; jangan publish token |
+| `AUTO_SYNC_ENABLED` | `1` | Nyalakan loop sinkronisasi otomatis saat container hidup |
+| `AUTO_SYNC_INTERVAL` | `300` | Interval cek commit baru, dalam detik |
 
 ## Troubleshooting
 
 - **401 Unauthorized:** token salah/kosong. Cek `data/server-token`.
 - **Container tidak sehat:** `docker compose ps` + `docker compose logs -f system-server`.
 - **Port sudah dipakai:** ganti `HOST_PORT`/`SSH_PORT` di `.env`.
-- **Runtime tidak ter-install:** cek `RUNTIME_AUTO_INSTALL=1` dan log server. Server butuh akses internet untuk mengunduh Node.js/Go/Rust.
+- **Runtime tidak ter-install:** cek `RUNTIME_AUTO_INSTALL=1` dan log server. Server butuh akses internet untuk mengunduh Node.js/Go.
 - **Repo sync gagal:** cek koneksi GitHub dan log container; untuk repo privat pastikan `GH_TOKEN` valid.
+- **Proyek baru tidak muncul:** pastikan `AUTO_SYNC_ENABLED=1`, atau panggil manual `POST /repo/sync` lalu `POST /repo/run`. Loop otomatis hanya mendeteksi perubahan `head` GitHub; proyek yang sudah berjalan tidak diulang.

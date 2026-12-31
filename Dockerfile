@@ -3,7 +3,7 @@
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
 # Image hanya memasang utilitas yang dibutuhkan server, Python, dan Node.js.
-# Go, Rust, compiler, dan toolchain tambahan tidak dipasang saat build; runtime
+# Go, compiler, dan toolchain tambahan tidak dipasang saat build; runtime
 # yang didukung dipasang otomatis ketika project membutuhkannya.
 #
 # Binary OpenCode TIDAK dipasang di image: binary-nya disimpan di project
@@ -35,7 +35,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git gnupg \
         openssh-server openssh-client \
-        bash socat jq tar xz-utils \
+        bash socat jq tar xz-utils util-linux \
         python3 python3-pip python3-venv \
         && apt-get clean && rm -rf /var/lib/apt/lists/*
 
@@ -68,4 +68,3 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/healthz" || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["/app/system-server.sh"]

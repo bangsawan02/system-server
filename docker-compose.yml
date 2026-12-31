@@ -30,8 +30,8 @@ services:
       - label=disable
 
     ports:
-      - "${HOST_PORT:-8000}:8000"     # HTTP API system server
-      - "${SSH_PORT:-2222}:22"        # SSH (openssh bawaan)
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8000}:8000"     # HTTP API system server
+      - "${BIND_ADDRESS:-127.0.0.1}:${SSH_PORT:-2222}:22"        # SSH (openssh bawaan)
       - "127.0.0.1:5055:5055"         # Gateway project (bind aplikasi ke 0.0.0.0:5055)
       - "127.0.0.1:4096:4096"         # OpenCode v2.5.1 (web UI dan API)
 
@@ -43,18 +43,20 @@ services:
       WORKSPACE_DIR: "/workspace"
       TOKEN_FILE: "/data/server-token"
       START_SSHD: "${START_SSHD:-1}"
-      START_DOCKERD: "${START_DOCKERD:-0}"
       ALLOW_PACKAGE_INSTALL: "${ALLOW_PACKAGE_INSTALL:-1}"
       ALLOWED_ROOTS: "${ALLOWED_ROOTS:-}"
       MAX_BODY_MB: "${MAX_BODY_MB:-64}"
       MAX_OUTPUT_CHARS: "${MAX_OUTPUT_CHARS:-200000}"
-      # Auto-install runtime tambahan on-demand (versi Node, Go, Rust, dll.)
+      # Auto-install runtime tambahan on-demand (versi Node, Go, dll.)
       RUNTIME_AUTO_INSTALL: "${RUNTIME_AUTO_INSTALL:-1}"
       TOOLCHAIN_DIR: "/data/toolchains"
       NODE_VERSION: "${NODE_VERSION:-22}"
       GO_VERSION: "${GO_VERSION:-1.23}"
       # Opsional: token GitHub untuk mengakses repo privat; tidak disimpan ke remote git.
       GH_TOKEN: "${GH_TOKEN:-}"
+      # Sinkronisasi otomatis saat container hidup (cek commit baru ke GitHub).
+      AUTO_SYNC_ENABLED: "${AUTO_SYNC_ENABLED:-1}"
+      AUTO_SYNC_INTERVAL: "${AUTO_SYNC_INTERVAL:-300}"
       # Path binary OpenCode di project gateway (default: $SYSTEM_REPO_DIR/projects/gateway/opencode/opencode).
       OPENCODE_BIN: "${OPENCODE_BIN:-}"
 

@@ -14,86 +14,220 @@ TOKEN_FILE="${TOKEN_FILE:-/data/server-token}"
 TOKEN="${SERVER_TOKEN:-}"
 ALLOW_NO_AUTH="${ALLOW_NO_AUTH:-0}"
 RUNTIME_AUTO_INSTALL="${RUNTIME_AUTO_INSTALL:-1}"
+ALLOW_PACKAGE_INSTALL="${ALLOW_PACKAGE_INSTALL:-1}"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-/data/toolchains}"
 . /app/repo-sync.sh
 MAX_BODY_MB="${MAX_BODY_MB:-64}"
 MAX_OUTPUT_CHARS="${MAX_OUTPUT_CHARS:-200000}"
+case "$PORT" in ''|*[!0-9]*) PORT=8000;; esac
+case "$MAX_BODY_MB" in ''|*[!0-9]*) MAX_BODY_MB=64;; esac
+case "$MAX_OUTPUT_CHARS" in ''|*[!0-9]*) MAX_OUTPUT_CHARS=200000;; esac
 
 # --- Helpers ----------------------------------------------------------------
 log() { printf '[system-server] %s\n' "$*" >&2; }
-json_escape() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+json_escape() { jq -Rsn -r '[inputs] | join("") | @json' | sed 's/^"//; s/"$//'; }
 send_response() { local s="$1" ct="$2" b="$3"; local l; l="$(LC_ALL=C printf '%s' "$b" | wc -c | tr -d '[:space:]')"; printf 'HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %s\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Access-Token\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\r\n%s' "$s" "$ct" "$l" "$b"; }
 send_json() { send_response "$1" "application/json" "$2"; }
-send_error() { local s="$1" m="$2"; m="${m//\\/\\\\}"; m="${m//\"/\\\"}"; send_json "$s" "{\"error\":\"$m\"}"; }
+send_error() { local s="$1" m="$2" r; r="$(jq -cn --arg e "$m" '{error:$e}' 2>/dev/null)"; [ -n "$r" ] || r='{"error":"error"}'; send_json "$s" "$r"; }
+
+percent_decode() {
+    local s="${1:-}" out="" i c hex ch
+    local LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        if [ "$c" = "%" ] && [ $((i + 2)) -lt ${#s} ]; then
+            hex="${s:i+1:2}"
+            case "$hex" in
+                [0-9A-Fa-f][0-9A-Fa-f])
+                    printf -v ch '%b' "\\x$hex"
+                    out+="$ch"
+                    i=$((i + 2))
+                    continue
+                    ;;
+            esac
+        fi
+        out+="$c"
+    done
+    printf '%s' "$out"
+}
 
 json_get() {
-    local key="$1" default="${2:-}"
+    local key="${1//\"/}" default="${2:-}" out
     [ -n "$BODY" ] || { printf '%s' "$default"; return; }
-    jq -r "if .[$key] == null then \"${default//\"/\\\"}\" else .[$key] | tostring end" 2>/dev/null <<<"$BODY" | head -1
+    out="$(jq -r --arg k "$key" --arg d "$default" 'if .[$k] == null then $d else .[$k] | tostring end' 2>/dev/null <<<"$BODY")" || out="$default"
+    printf '%s' "$out"
 }
 
 # --- Token ------------------------------------------------------------------
+ct_equal() {
+    local a="$1" b="$2" i diff=0 max=0 ca cb
+    local al=${#a} bl=${#b}
+    max=$al; [ "$bl" -gt "$max" ] && max=$bl
+    for ((i = 0; i < max; i++)); do
+        ca=0; cb=0
+        [ "$i" -lt "$al" ] && printf -v ca '%d' "'${a:i:1}"
+        [ "$i" -lt "$bl" ] && printf -v cb '%d' "'${b:i:1}"
+        diff=$((diff | (ca ^ cb)))
+    done
+    [ "$diff" -eq 0 ]
+}
+strip_bearer() {
+    local v="$1"
+    if [[ "$v" =~ ^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+ ]]; then
+        v="${v#"${BASH_REMATCH[0]}"}"
+    fi
+    printf '%s' "$v"
+}
 load_token() {
     [ -n "$TOKEN" ] && return 0
     [ "$ALLOW_NO_AUTH" = "1" ] && return 0
-    if [ -f "$TOKEN_FILE" ]; then TOKEN="$(cat "$TOKEN_FILE")"; export SERVER_TOKEN="$TOKEN"; return 0; fi
+    if [ -f "$TOKEN_FILE" ]; then
+        TOKEN="$(cat "$TOKEN_FILE" 2>/dev/null | tr -d '[:space:]')"
+        [ -n "$TOKEN" ] && { export SERVER_TOKEN="$TOKEN"; return 0; }
+    fi
     TOKEN="$(head -c 32 /dev/urandom 2>/dev/null | base64 | tr -d '\n=+/ ' | cut -c1-32)"
-    [ -z "$TOKEN" ] && TOKEN="dev-token-$(date +%s)"
+    [ -n "$TOKEN" ] || return 1
     echo "$TOKEN" > "$TOKEN_FILE" 2>/dev/null || true
     export SERVER_TOKEN="$TOKEN"
-    log "SERVER_TOKEN dibuat: $TOKEN (simpan di $TOKEN_FILE)"
+    log "SERVER_TOKEN dibuat otomatis (tersimpan di $TOKEN_FILE)"
 }
-check_auth() { [ "$ALLOW_NO_AUTH" = "1" ] && return 0; local a="$1"; printf '%s' "$a" | grep -qi '^Bearer ' && a="$(printf '%s' "$a" | sed 's/^[Bb]earer //')"; [ "$a" = "$TOKEN" ]; }
+check_auth() {
+    [ "$ALLOW_NO_AUTH" = "1" ] && return 0
+    [ -n "$TOKEN" ] || return 1
+    local a; a="$(strip_bearer "$1")"
+    [ -n "$a" ] || return 1
+    ct_equal "$a" "$TOKEN"
+}
 
 # --- Runtime auto-install ---------------------------------------------------
 runtime_installed() {
-    case "$1" in python|python3) command -v python3 >/dev/null;; pip) command -v pip3 >/dev/null || command -v pip >/dev/null;; node) command -v node >/dev/null;; go) command -v go >/dev/null;; rust|cargo) command -v cargo >/dev/null;; *) command -v "$1" >/dev/null;; esac
+    case "$1" in python|python3) command -v python3 >/dev/null;; pip) command -v pip3 >/dev/null || command -v pip >/dev/null;; node) command -v node >/dev/null;; go) command -v go >/dev/null;; *) command -v "$1" >/dev/null;; esac
 }
 ensure_runtime() {
-    [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
-    runtime_installed "$1" && return 0
+    local m a vs d cur w gv tmpf
     case "$1" in
-        python|python3) log "Install Python..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip >/dev/null 2>&1 && runtime_installed python;;
-        pip) log "Install pip..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3-pip >/dev/null 2>&1 || python3 -m ensurepip --upgrade >/dev/null 2>&1 && runtime_installed pip;;
-        node) local m="${NODE_VERSION:-22}"; m="${m%%.*}"; local a; a="$(uname -m)"; [ "$a" = "x86_64" ] && a="x64" || a="arm64"
-            local vs; vs="$(curl -fsSL --retry 3 "https://nodejs.org/dist/latest-v${m}/SHASUMS256.txt" 2>/dev/null | grep "linux-${a}.tar.xz" | head -1 | sed -E 's/.*node-(v[0-9]+\.[0-9]+\.[0-9]+)-linux.*/\1/')"
-            [ -z "$vs" ] && { log "gagal menentukan versi Node latest-v$m"; return 1; }
-            local d="$TOOLCHAIN_DIR/node/$vs"; mkdir -p "$d"; [ -f "$d/bin/node" ] && { export PATH="$d/bin:$PATH"; return 0; }
-            log "Download Node $vs..."; curl -fsSL --retry 3 "https://nodejs.org/dist/${vs}/node-${vs}-linux-${a}.tar.xz" -o "$TOOLCHAIN_DIR/node.tar.xz" && tar -xJf "$TOOLCHAIN_DIR/node.tar.xz" -C "$d" --strip-components=1 2>/dev/null && rm -f "$TOOLCHAIN_DIR/node.tar.xz" && export PATH="$d/bin:$PATH" && runtime_installed node;;
-        go) local a; a="$(uname -m)"; [ "$a" = "x86_64" ] && a="amd64" || a="arm64"
-            local w="${GO_VERSION:-1.23}" gv
-            case "$w" in *.*.*) gv="go$w";; *) gv="$(curl -fsSL --retry 3 "https://go.dev/VERSION?m=text" 2>/dev/null | head -1)"; [ -z "$gv" ] && gv="go$w";; esac
-            local d="$TOOLCHAIN_DIR/go/$gv"; mkdir -p "$d"; [ -f "$d/go/bin/go" ] && { export PATH="$d/go/bin:$PATH"; return 0; }
-            log "Download Go $gv..."; curl -fsSL --retry 3 "https://go.dev/dl/${gv}.linux-${a}.tar.gz" -o "$TOOLCHAIN_DIR/go.tar.gz" && tar -xzf "$TOOLCHAIN_DIR/go.tar.gz" -C "$d" 2>/dev/null && rm -f "$TOOLCHAIN_DIR/go.tar.gz" && export PATH="$d/go/bin:$PATH" && runtime_installed go;;
-        rust|cargo) local d="$TOOLCHAIN_DIR/rust"; mkdir -p "$d"; [ -f "$d/bin/cargo" ] && { export PATH="$d/bin:$PATH"; return 0; }; log "Download Rust..."; curl -fsSL --retry 3 https://sh.rustup.rs -o "$TOOLCHAIN_DIR/rustup-init" && chmod +x "$TOOLCHAIN_DIR/rustup-init" && CARGO_HOME="$d/cargo" RUSTUP_HOME="$d/rustup" PATH="$d/bin:$PATH" "$TOOLCHAIN_DIR/rustup-init" -y --default-toolchain stable --profile minimal >/dev/null 2>&1 && rm -f "$TOOLCHAIN_DIR/rustup-init" && export PATH="$d/bin:$PATH" && runtime_installed cargo;;
+        python|python3)
+            runtime_installed python && return 0
+            [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
+            [ "$ALLOW_PACKAGE_INSTALL" = "1" ] || return 1
+            log "Install Python..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip >/dev/null 2>&1 && runtime_installed python;;
+        pip)
+            runtime_installed pip && return 0
+            [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
+            [ "$ALLOW_PACKAGE_INSTALL" = "1" ] || return 1
+            log "Install pip..."
+            apt-get update -qq >/dev/null 2>&1
+            apt-get install -y -qq python3-pip >/dev/null 2>&1 || python3 -m ensurepip --upgrade >/dev/null 2>&1
+            runtime_installed pip;;
+        node)
+            m="${NODE_VERSION:-22}"; m="${m%%.*}"
+            case "$m" in ''|*[!0-9]*) m=22;; esac
+            if command -v node >/dev/null 2>&1; then
+                cur="$(node --version 2>/dev/null | sed 's/^v//' | cut -d. -f1)"
+                [ "$cur" = "$m" ] && return 0
+            fi
+            [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
+            case "$(uname -m)" in x86_64) a="x64";; aarch64|arm64) a="arm64";; *) log "Node: arsitektur tidak didukung: $(uname -m)"; return 1;; esac
+            vs="$(curl -fsSL --retry 3 "https://nodejs.org/dist/latest-v${m}/SHASUMS256.txt" 2>/dev/null | grep "linux-${a}.tar.xz" | head -1 | sed -E 's/.*node-(v[0-9]+\.[0-9]+\.[0-9]+)-linux.*/\1/')"
+            [ -n "$vs" ] || { log "gagal menentukan versi Node latest-v$m"; return 1; }
+            d="$TOOLCHAIN_DIR/node/$vs"; mkdir -p "$d"
+            if [ -x "$d/bin/node" ]; then export PATH="$d/bin:$PATH"; return 0; fi
+            tmpf="$TOOLCHAIN_DIR/node-${vs}.tar.xz.$$"
+            log "Download Node $vs..."
+            if curl -fsSL --retry 3 "https://nodejs.org/dist/${vs}/node-${vs}-linux-${a}.tar.xz" -o "$tmpf" && tar -xJf "$tmpf" -C "$d" --strip-components=1 2>/dev/null; then
+                rm -f "$tmpf"; export PATH="$d/bin:$PATH"; runtime_installed node
+            else
+                rm -f "$tmpf"; return 1
+            fi;;
+        go)
+            w="${GO_VERSION:-1.23}"; gv=""
+            case "$w" in
+                *.*.*) gv="go$w";;
+                *.*) gv="go${w}.0";;
+            esac
+            if [ -z "$gv" ]; then
+                [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
+                gv="$(curl -fsSL --retry 3 "https://go.dev/VERSION?m=text" 2>/dev/null | head -1)"
+                [ -n "$gv" ] || { log "gagal menentukan versi Go terbaru"; return 1; }
+            fi
+            if command -v go >/dev/null 2>&1; then
+                cur="$(go version 2>/dev/null | awk '{print $3}')"
+                [ "$cur" = "$gv" ] && return 0
+            fi
+            [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
+            case "$(uname -m)" in x86_64) a="amd64";; aarch64|arm64) a="arm64";; *) log "Go: arsitektur tidak didukung: $(uname -m)"; return 1;; esac
+            d="$TOOLCHAIN_DIR/go/$gv"; mkdir -p "$d"
+            if [ -x "$d/go/bin/go" ]; then export PATH="$d/go/bin:$PATH"; return 0; fi
+            tmpf="$TOOLCHAIN_DIR/${gv}.tar.gz.$$"
+            log "Download Go $gv..."
+            if curl -fsSL --retry 3 "https://go.dev/dl/${gv}.linux-${a}.tar.gz" -o "$tmpf" && tar -xzf "$tmpf" -C "$d" 2>/dev/null; then
+                rm -f "$tmpf"; export PATH="$d/go/bin:$PATH"; runtime_installed go
+            else
+                rm -f "$tmpf"; return 1
+            fi;;
+        *)
+            runtime_installed "$1";;
     esac
 }
 
 # --- Read HTTP request ------------------------------------------------------
-METHOD=""; REQ_PATH=""; QUERY=""; HEADERS=""; BODY=""
+METHOD=""; REQ_PATH=""; QUERY=""; HEADERS=""; BODY=""; UPLOAD_CONTENT_LENGTH=0
 read_request() {
-    local h="" line
-    while IFS= read -r line; do line="${line%$'\r'}"; [ -z "$line" ] && break; h+="$line"$'\n'; done
-    local cl; cl="$(printf '%s' "$h" | grep -i '^Content-Length:' | head -1 | sed 's/^[^0-9]*//' | tr -d ' ')"
-    case "$cl" in ''|*[!0-9]*) cl=0;; esac
-    if [ -n "$cl" ] && [ "$cl" -gt 0 ]; then
-        local max=$((MAX_BODY_MB * 1024 * 1024))
-        [ "$cl" -gt "$max" ] && { send_error 413 "body melebihi batas ${MAX_BODY_MB} MB"; exit 0; }
-        head -c "$cl" > "/tmp/req_body_$$"; BODY="$(cat "/tmp/req_body_$$")"; rm -f "/tmp/req_body_$$"
-    fi
+    local h="" line start=$SECONDS ok=1
+    while IFS= read -r -t 15 line; do
+        line="${line%$'\r'}"
+        [ $((SECONDS - start)) -gt 30 ] && { send_error 408 "header timeout"; exit 0; }
+        [ -z "$line" ] && break
+        h+="$line"$'\n'
+        [ ${#h} -gt 65536 ] && { send_error 431 "header terlalu besar"; exit 0; }
+    done || ok=0
+    [ "$ok" = "1" ] || [ -n "$h" ] || exit 0
+    HEADERS="$h"
     local fl; fl="$(printf '%s' "$h" | head -1)"
     METHOD="$(printf '%s' "$fl" | awk '{print $1}')"
     REQ_PATH="$(printf '%s' "$fl" | awk '{print $2}')"
-    HEADERS="$h"
     case "$REQ_PATH" in *\?*) QUERY="${REQ_PATH#*\?}"; REQ_PATH="${REQ_PATH%\?*}";; *) QUERY="";; esac
-    [ "${#REQ_PATH}" -gt 1 ] && REQ_PATH="${REQ_PATH%/}"
+    REQ_PATH="$(percent_decode "$REQ_PATH")"
+    while [ "${#REQ_PATH}" -gt 1 ] && [ "${REQ_PATH}" != "${REQ_PATH%/}" ]; do REQ_PATH="${REQ_PATH%/}"; done
+    if printf '%s' "$h" | grep -qi '^Transfer-Encoding:.*chunked'; then
+        send_error 400 "Transfer-Encoding chunked tidak didukung; gunakan Content-Length"
+        exit 0
+    fi
+    local cl; cl="$(printf '%s' "$h" | grep -i '^Content-Length:' | head -1 | sed 's/^[^:]*://' | tr -d ' \t\r')"
+    case "$cl" in
+        '') cl=0;;
+        *[!0-9]*) send_error 400 "Content-Length tidak valid"; exit 0;;
+    esac
+    UPLOAD_CONTENT_LENGTH="$cl"
+    if [ "$cl" -gt 0 ]; then
+        local max=$((MAX_BODY_MB * 1024 * 1024))
+        [ "$cl" -gt "$max" ] && { send_error 413 "body melebihi batas ${MAX_BODY_MB} MB"; exit 0; }
+        case "$METHOD:$REQ_PATH" in
+            POST:/files/upload)
+                : # body dibaca handler upload; jangan dikonsumsi di sini
+                ;;
+            *)
+                local tmp got
+                tmp="$(mktemp /tmp/req_body.XXXXXX)"
+                timeout -k 5 120 head -c "$cl" > "$tmp" 2>/dev/null
+                got="$(wc -c < "$tmp" | tr -d ' ')"
+                if [ "$got" != "$cl" ]; then rm -f "$tmp"; send_error 408 "body tidak lengkap"; exit 0; fi
+                BODY="$(cat "$tmp")"; rm -f "$tmp"
+                ;;
+        esac
+    fi
 }
-get_query_val() { printf '%s' "$QUERY" | sed 's/&/\n/g' | grep "^$1=" | head -1 | sed "s/^$1=//" | sed 's/%20/ /g; s/%2F/\//g'; }
-get_header_val() { printf '%s' "$HEADERS" | grep -i "^$1:" | head -1 | sed 's/^[^:]*: *//' | tr -d '\r'; }
+get_query_val() {
+    local v
+    v="$(printf '%s' "$QUERY" | sed 's/&/\n/g' | grep "^$1=" | head -1 | sed "s/^$1=//")"
+    percent_decode "$v"
+}
+get_header_val() { printf '%s' "$HEADERS" | grep -i "^$1:" | head -1 | sed 's/^[^:]*: *//; s/[[:space:]]*$//' | tr -d '\r'; }
 get_auth_token() {
     local a xat qt
     a="$(get_header_val 'Authorization')"
-    printf '%s' "$a" | grep -qi '^Bearer ' && { printf '%s' "$a" | sed 's/^[Bb]earer //'; return; }
+    if [[ "$a" =~ ^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+ ]]; then printf '%s' "$(strip_bearer "$a")"; return; fi
+    [ -n "$a" ] && { printf '%s' "$a"; return; }
     xat="$(get_header_val 'X-Access-Token')"; [ -n "$xat" ] && { printf '%s' "$xat"; return; }
     qt="$(get_query_val 'access_token')"; [ -n "$qt" ] && { printf '%s' "$qt"; return; }
     qt="$(get_query_val 'token')"; [ -n "$qt" ] && printf '%s' "$qt"
@@ -104,31 +238,86 @@ run_cmd() {
     local cmd="$1" cwd="${2:-$WORKSPACE_DIR}" timeout="${3:-120}"
     case "$timeout" in ''|*[!0-9]*) timeout=120;; esac
     [ "$timeout" -gt 3600 ] && timeout=3600; [ "$timeout" -lt 1 ] && timeout=1
-    local out code=0 out_file="/tmp/run_out_$$"
-    if [ -d "$cwd" ]; then
-        (cd "$cwd" 2>/dev/null && timeout "$timeout" bash -c "$cmd") >"$out_file" 2>&1
-        code=$?
+    local out="" code=0 trunc=false r="" out_file tmp_pid wt limit timed_out grace clean
+    if [ ! -d "$cwd" ]; then
+        r="$(jq -cn --arg command "$cmd" --arg cwd "$cwd" --argjson timeout_sec "$timeout" '{command:$command,cwd:$cwd,exit_code:1,timeout_sec:$timeout_sec,stdout:"",truncated:false,error:"cwd tidak ditemukan"}' 2>/dev/null)"
+        printf '%s' "$r"; return 0
+    fi
+    out_file="$(mktemp /tmp/run_out.XXXXXX)"
+    if command -v setsid >/dev/null 2>&1; then
+        (cd "$cwd" && exec setsid bash -c "$cmd") >"$out_file" 2>&1 &
+        tmp_pid=$!; wt=0; limit=$((timeout * 10)); timed_out=0; grace=0
+        while pid_is_alive "$tmp_pid"; do
+            if [ "$wt" -ge "$limit" ]; then
+                timed_out=1
+                kill -TERM -- "-$tmp_pid" 2>/dev/null || kill -TERM "$tmp_pid" 2>/dev/null
+                break
+            fi
+            sleep 0.2; wt=$((wt + 2))
+        done
+        if [ "$timed_out" = "1" ]; then
+            while [ "$grace" -lt 10 ]; do
+                pid_is_alive "$tmp_pid" || group_is_alive "$tmp_pid" || break
+                sleep 0.2; grace=$((grace + 1))
+            done
+            if pid_is_alive "$tmp_pid" || group_is_alive "$tmp_pid"; then
+                kill -KILL -- "-$tmp_pid" 2>/dev/null || kill -KILL "$tmp_pid" 2>/dev/null
+            fi
+            wait "$tmp_pid" 2>/dev/null; code=124
+        else
+            wait "$tmp_pid" 2>/dev/null; code=$?
+        fi
     else
-        timeout "$timeout" bash -c "$cmd" >"$out_file" 2>&1
+        (cd "$cwd" && timeout --signal=TERM --kill-after=5 "$timeout" bash -c "$cmd") >"$out_file" 2>&1
         code=$?
     fi
-    out="$(cat "$out_file")"; rm -f "$out_file"
-    out="${out//\\/\\\\}"; out="${out//\"/\\\"}"; out="${out//$'\n'/\\n}"
-    printf '{"command":"%s","cwd":"%s","exit_code":%d,"timeout_sec":%d,"stdout":"%s"}' "$(printf '%s' "$cmd" | json_escape)" "$(printf '%s' "$cwd" | json_escape)" "$code" "$timeout" "$(printf '%s' "$out" | json_escape)"
+    out="$(cat "$out_file"; printf x)"; out="${out%x}"; rm -f "$out_file"
+    if [ "${#out}" -gt "$MAX_OUTPUT_CHARS" ]; then out="${out:0:$MAX_OUTPUT_CHARS}"; trunc=true; fi
+    r="$(jq -cn --arg command "$cmd" --arg cwd "$cwd" --arg stdout "$out" --argjson exit_code "$code" --argjson timeout_sec "$timeout" --argjson truncated "$trunc" '{command:$command,cwd:$cwd,exit_code:$exit_code,timeout_sec:$timeout_sec,stdout:$stdout,truncated:$truncated}' 2>/dev/null)"
+    if [ -z "$r" ]; then
+        clean="$(printf '%s' "$out" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null; printf x)"; clean="${clean%x}"
+        r="$(jq -cn --arg command "$cmd" --arg cwd "$cwd" --arg stdout "$clean" --argjson exit_code "$code" --argjson timeout_sec "$timeout" --argjson truncated "$trunc" '{command:$command,cwd:$cwd,exit_code:$exit_code,timeout_sec:$timeout_sec,stdout:$stdout,truncated:$truncated}' 2>/dev/null)"
+    fi
+    printf '%s' "$r"
 }
 
 # --- File helpers -----------------------------------------------------------
 resolve_path() { local r="$1"; [ -z "$r" ] && r="$WORKSPACE_DIR"; case "$r" in /*) ;; *) r="$WORKSPACE_DIR/$r";; esac; printf '%s' "$r"; }
 canonical_path() {
-    local p="$1" d
-    if [ -e "$p" ]; then readlink -f "$p" 2>/dev/null || printf '%s' "$p"
-    else d="$(readlink -f "$(dirname "$p")" 2>/dev/null || printf '%s' "$(dirname "$p")")"; printf '%s/%s' "$d" "$(basename "$p")"; fi
+    local p="$1" suffix="" parent canon combined comp
+    while [ ! -e "$p" ]; do
+        suffix="/$(basename "$p")$suffix"
+        parent="$(dirname "$p")"
+        [ "$parent" = "$p" ] && break
+        p="$parent"
+    done
+    canon="$(readlink -f "$p" 2>/dev/null || printf '%s' "$p")"
+    combined="$canon$suffix"
+    local -a parts=() comps=()
+    IFS='/' read -r -a comps <<<"$combined"
+    for comp in "${comps[@]}"; do
+        case "$comp" in
+            ''|.) ;;
+            ..) [ "${#parts[@]}" -gt 0 ] && parts=("${parts[@]:0:${#parts[@]}-1}") ;;
+            *) parts+=("$comp") ;;
+        esac
+    done
+    if [ "${#parts[@]}" -eq 0 ]; then
+        case "$combined" in /*) printf '/';; *) printf '.';; esac
+    elif [ "${combined:0:1}" = "/" ]; then
+        (IFS='/'; printf '/%s' "${parts[*]}")
+    else
+        (IFS='/'; printf '%s' "${parts[*]}")
+    fi
 }
 is_allowed_root() {
     local p; p="$(canonical_path "$1")"
     [ -z "${ALLOWED_ROOTS:-}" ] && return 0
     local r
-    for r in $(printf '%s' "$ALLOWED_ROOTS" | sed 's/,/ /g'); do
+    local -a roots=()
+    IFS=',' read -r -a roots <<<"$ALLOWED_ROOTS"
+    for r in "${roots[@]}"; do
+        [ -n "$r" ] || continue
         r="$(canonical_path "$r")"
         case "$p" in "$r"|"$r"/*) return 0;; esac
     done
@@ -147,62 +336,182 @@ repo_sync() {
 }
 
 # --- Detect project ---------------------------------------------------------
+has_glob() { compgen -G "$1" >/dev/null 2>&1; }
+is_python_project() { local d="$1"; [ -f "$d/requirements.txt" ] || [ -f "$d/pyproject.toml" ] || has_glob "$d/*.py"; }
+is_docker_project() { local d="$1"; has_glob "$d/docker-compose*.yml" || has_glob "$d/docker-compose*.yaml"; }
 detect_project() {
     local d="$1" t=""
     [ -f "$d/package.json" ] && t="node"
-    [ -f "$d/requirements.txt" ] || [ -f "$d/pyproject.toml" ] || ls "$d"/*.py >/dev/null 2>&1 && { [ -n "$t" ] && t="${t},python" || t="python"; }
-    [ -f "$d/go.mod" ] && { [ -n "$t" ] && t="${t},go" || t="go"; }
-    [ -f "$d/Cargo.toml" ] && { [ -n "$t" ] && t="${t},rust" || t="rust"; }
-    [ -f "$d/Dockerfile" ] && { [ -n "$t" ] && t="${t},docker" || t="docker"; }
-    ls "$d"/docker-compose*.yml >/dev/null 2>&1 && { [ -n "$t" ] && t="${t},docker" || t="docker"; }
-    ls "$d"/*.sh >/dev/null 2>&1 && { [ -n "$t" ] && t="${t},shell" || t="shell"; }
-    [ -z "$t" ] && return 1; printf '%s' "$t"
+    if is_python_project "$d"; then t="${t:+$t,}python"; fi
+    [ -f "$d/go.mod" ] && t="${t:+$t,}go"
+    if is_docker_project "$d"; then t="${t:+$t,}docker"; fi
+    if has_glob "$d/*.sh"; then t="${t:+$t,}shell"; fi
+    [ -n "$t" ] || return 1
+    printf '%s' "$t"
 }
 find_entry() { local d="$1" l="$2"; case "$l" in python) for f in main.py app.py server.py run.py gateway.py bot.py; do [ -f "$d/$f" ] && { printf '%s' "$f"; return 0; } done; for f in "$d"/*.py; do [ -f "$f" ] && { printf '%s' "$(basename "$f")"; return 0; }; done;; node) for f in server.js index.js app.js main.js; do [ -f "$d/$f" ] && { printf '%s' "$f"; return 0; }; done;; esac; return 1; }
 
 resolve_project_command() {
-    local d="$1" entry script
+    local d="$1" entry script known
     PROJECT_RUN_COMMAND=""
     if [ -f "$d/package.json" ]; then
         ensure_runtime node || return 1
-        PROJECT_RUN_COMMAND="npm install --no-audit --no-fund && npm start"
-    elif [ -f "$d/requirements.txt" ] || [ -f "$d/pyproject.toml" ] || ls "$d"/*.py >/dev/null 2>&1; then
+        if jq -e '.scripts.start' "$d/package.json" >/dev/null 2>&1; then
+            PROJECT_RUN_COMMAND="npm install --no-audit --no-fund && npm start"
+        else
+            entry="$(find_entry "$d" node)" || { log "package.json tanpa script start dan tanpa entry JS di $d"; return 1; }
+            printf -v entry '%q' "$entry"
+            PROJECT_RUN_COMMAND="npm install --no-audit --no-fund && node $entry"
+        fi
+    elif is_python_project "$d"; then
         ensure_runtime python || return 1
         entry="$(find_entry "$d" python)" || entry=""
         [ -n "$entry" ] || { log "entry Python tidak ditemukan di $d"; return 1; }
         printf -v entry '%q' "$entry"
         if [ -f "$d/requirements.txt" ]; then
             PROJECT_RUN_COMMAND="python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt && .venv/bin/python $entry"
+        elif [ -f "$d/pyproject.toml" ]; then
+            PROJECT_RUN_COMMAND="python3 -m venv .venv && { .venv/bin/python -m pip install --disable-pip-version-check . || true; } && .venv/bin/python $entry"
         else
             PROJECT_RUN_COMMAND="python3 $entry"
         fi
     elif [ -f "$d/go.mod" ]; then
         ensure_runtime go || return 1
         PROJECT_RUN_COMMAND="go run ."
-    elif [ -f "$d/Cargo.toml" ]; then
-        ensure_runtime rust || return 1
-        PROJECT_RUN_COMMAND="cargo run"
+    elif is_docker_project "$d"; then
+        command -v docker >/dev/null 2>&1 || { log "docker CLI tidak tersedia untuk project $d"; return 1; }
+        PROJECT_RUN_COMMAND="docker compose up -d"
     else
-        script="$(find "$d" -maxdepth 1 -type f -name '*.sh' -print | sort | head -1)"
-        [ -n "$script" ] || return 1
-        printf -v script '%q' "$(basename "$script")"
+        script=""
+        for known in run.sh start.sh main.sh app.sh server.sh; do
+            if [ -f "$d/$known" ]; then script="$known"; break; fi
+        done
+        if [ -z "$script" ]; then
+            local -a scripts=()
+            mapfile -t scripts < <(find "$d" -maxdepth 1 -type f -name '*.sh' -print | sort)
+            if [ "${#scripts[@]}" -eq 1 ]; then
+                script="$(basename "${scripts[0]}")"
+            elif [ "${#scripts[@]}" -gt 1 ]; then
+                log "banyak script .sh tanpa entry dikenal di $d; tentukan command sendiri"
+                return 1
+            else
+                return 1
+            fi
+        fi
+        printf -v script '%q' "$script"
         PROJECT_RUN_COMMAND="bash $script"
     fi
 }
+normalize_project() {
+    local p="$1"
+    while [ "${#p}" -gt 1 ] && [ "${p}" != "${p%/}" ]; do p="${p%/}"; done
+    while [ "${p#./}" != "$p" ]; do p="${p#./}"; done
+    printf '%s' "$p"
+}
+project_key() {
+    printf '%s' "$1" | sed 's/%/%25/g; s/-/%2D/g; s/\//-/g'
+}
+legacy_project_key() { printf '%s' "$1" | tr '/' '-'; }
+pid_is_alive() {
+    local pid="$1" s state
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    if [ -r "/proc/$pid/stat" ]; then
+        s="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+        [ -n "$s" ] || return 1
+        s="${s##*) }"
+        state="${s%% *}"
+        [ "$state" = "Z" ] && return 1
+        return 0
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+group_is_alive() {
+    local target="$1" f s rest state pgrp found=0
+    for f in /proc/[0-9]*/stat; do
+        [ -e "$f" ] || continue
+        found=1
+        s="$(cat "$f" 2>/dev/null)" || continue
+        rest="${s##*) }"
+        state="${rest%% *}"
+        rest="${rest#* }"; rest="${rest#* }"
+        pgrp="${rest%% *}"
+        if [ "$pgrp" = "$target" ] && [ "$state" != "Z" ]; then return 0; fi
+    done
+    [ "$found" = "1" ] && return 1
+    kill -0 -- "-$target" 2>/dev/null
+}
+read_pidfile() {
+    # arg: pidfile path. Cetak "pid starttime" bila pid hidup (bukan zombie) & cocok, gagal selain itu.
+    local f="$1" pid="" st="" cur=""
+    [ -f "$f" ] || return 1
+    read -r pid st < "$f" || return 1
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    pid_is_alive "$pid" || return 1
+    if [ -n "$st" ] && [ -r "/proc/$pid/stat" ]; then
+        cur="$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)"
+        [ "$cur" = "$st" ] || return 1
+    fi
+    printf '%s %s' "$pid" "${st:--}"
+}
+find_project_pid() {
+    # arg: project ternormalisasi. Cetak "pid starttime pidfile" bila berjalan, gagal selain itu.
+    local p="$1" pf out
+    for pf in "$SYSTEM_REPO_DIR/.system-server/pids/$(project_key "$p").pid" "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "$p").pid"; do
+        out="$(read_pidfile "$pf")" && { printf '%s %s' "$out" "$pf"; return 0; }
+    done
+    return 1
+}
+kill_project_pid() {
+    # arg: pid. Bunuh process group (leader setsid) bila ada, TERM lalu KILL setelah grace.
+    # Zombie dianggap mati (leader bisa jadi yatim yang belum di-reap init).
+    local pid="$1" i=0 alive=0
+    if group_is_alive "$pid"; then kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+    else kill -TERM "$pid" 2>/dev/null; fi
+    for i in $(seq 1 15); do
+        alive=0
+        pid_is_alive "$pid" && alive=1
+        group_is_alive "$pid" && alive=1
+        [ "$alive" = "0" ] && return 0
+        sleep 0.2
+    done
+    if group_is_alive "$pid"; then kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+    else kill -KILL "$pid" 2>/dev/null; fi
+    for i in $(seq 1 10); do
+        alive=0
+        pid_is_alive "$pid" && alive=1
+        group_is_alive "$pid" && alive=1
+        [ "$alive" = "0" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
 
 start_project_background() {
-    local project="$1" dir="$2"
-    local key; key="$(printf '%s' "$project" | tr '/' '-')"
+    local project dir key existing st=""
+    project="$(normalize_project "$1")"; dir="$2"
+    key="$(project_key "$project")"
     PROJECT_LOG="$SYSTEM_REPO_DIR/.system-server/logs/$key.log"
     mkdir -p "$SYSTEM_REPO_DIR/.system-server/logs" "$SYSTEM_REPO_DIR/.system-server/pids" || return 1
-    nohup bash -c 'cd "$1" && exec bash -c "$2"' _ "$dir" "$PROJECT_RUN_COMMAND" \
-        > "$PROJECT_LOG" 2>&1 </dev/null &
+    if existing="$(find_project_pid "$project")"; then
+        PROJECT_PID="${existing%% *}"
+        log "project sudah berjalan: $project (pid $PROJECT_PID)"
+        return 2
+    fi
+    rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$key.pid" "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "$project").pid"
+    if command -v setsid >/dev/null 2>&1; then
+        nohup setsid bash -c 'cd "$1" && exec bash -c "$2"' _ "$dir" "$PROJECT_RUN_COMMAND" \
+            > "$PROJECT_LOG" 2>&1 </dev/null &
+    else
+        nohup bash -c 'cd "$1" && exec bash -c "$2"' _ "$dir" "$PROJECT_RUN_COMMAND" \
+            > "$PROJECT_LOG" 2>&1 </dev/null &
+    fi
     PROJECT_PID=$!
-    printf '%s\n' "$PROJECT_PID" > "$SYSTEM_REPO_DIR/.system-server/pids/$key.pid"
+    [ -r "/proc/$PROJECT_PID/stat" ] && st="$(awk '{print $22}' "/proc/$PROJECT_PID/stat" 2>/dev/null)"
+    printf '%s %s\n' "$PROJECT_PID" "$st" > "$SYSTEM_REPO_DIR/.system-server/pids/$key.pid" || return 1
 }
 
 auto_run_projects() {
-    local d project types
+    local d project types rc
     [ -d "$SYSTEM_REPO_DIR" ] || { log "repo belum tersedia; project tidak dijalankan"; return 0; }
     for d in "$SYSTEM_REPO_DIR"/*/ "$SYSTEM_REPO_DIR"/*/*/; do
         [ -d "$d" ] || continue
@@ -212,8 +521,11 @@ auto_run_projects() {
             log "project dilewati (tidak dapat dijalankan): $project"
             continue
         fi
-        if start_project_background "$project" "$d"; then
+        start_project_background "$project" "$d"; rc=$?
+        if [ "$rc" = "0" ]; then
             log "project berjalan: $project (pid $PROJECT_PID)"
+        elif [ "$rc" = "2" ]; then
+            log "project sudah berjalan: $project (pid $PROJECT_PID)"
         else
             log "gagal menjalankan project: $project" >&2
         fi
@@ -223,9 +535,13 @@ auto_run_projects() {
 # --- Main handler -----------------------------------------------------------
 handle() {
     load_token
+    if [ "$METHOD" = "OPTIONS" ]; then send_response 204 "text/plain" ""; exit 0; fi
     local at; at="$(get_auth_token)"
     if [ "$REQ_PATH" != "/healthz" ] && [ "$REQ_PATH" != "/health" ]; then
         check_auth "$at" || { send_error 401 "token tidak valid / tidak diberikan"; exit 0; }
+    fi
+    if [ "$METHOD" = "POST" ] && [ "$REQ_PATH" != "/files/upload" ] && [ -n "$BODY" ]; then
+        printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1 || { send_error 400 "body harus JSON object yang valid"; exit 0; }
     fi
 
     case "$METHOD" in
@@ -236,39 +552,57 @@ handle() {
                 /) send_json 200 '{"name":"system-server","version":"shell-1.0.0","auth_required":true,"endpoints":["GET /healthz","POST /exec","POST /run","GET /files/list","GET /files/read","POST /files/write","GET /repo/status","POST /repo/sync","GET /repo/projects","POST /repo/run"]}';;
                 /info)
                     local rt="{"; local first=1 n
-                    for n in python node go rust pip; do runtime_installed "$n" && { [ $first -eq 1 ] && first=0 || rt="${rt},"; rt="${rt}\"$n\":true"; }; done
+                    for n in python node go pip; do runtime_installed "$n" && { [ $first -eq 1 ] && first=0 || rt="${rt},"; rt="${rt}\"$n\":true"; }; done
                     rt="${rt}}"; send_json 200 "{\"name\":\"system-server\",\"version\":\"shell-1.0.0\",\"port\":$PORT,\"workspace_dir\":\"$(printf '%s' "$WORKSPACE_DIR" | json_escape)\",\"toolchain_dir\":\"$(printf '%s' "$TOOLCHAIN_DIR" | json_escape)\",\"runtimes\":$rt}";;
                 /tools)
                     local tl="{"; local first=1 n
-                    for n in python3 node go cargo gcc make curl wget git ssh docker docker-compose; do command -v "$n" >/dev/null 2>&1 && { [ $first -eq 1 ] && first=0 || tl="${tl},"; tl="${tl}\"$n\":true"; }; done
+                    for n in python3 node go gcc make curl wget git ssh docker docker-compose; do command -v "$n" >/dev/null 2>&1 && { [ $first -eq 1 ] && first=0 || tl="${tl},"; tl="${tl}\"$n\":true"; }; done
                     tl="${tl}}"; send_json 200 "{\"tools\":$tl}";;
                 /files/list)
                     local t; t="$(resolve_path "$(get_query_val 'path')")"
                     is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
                     [ ! -e "$t" ] && { send_error 404 "path tidak ditemukan"; exit 0; }
                     [ -f "$t" ] && { send_json 200 "$(stat_info "$t")"; exit 0; }
-                    local entries="[]" n f s
-                    while IFS= read -r n; do
+                    local entries="[]" nfull n f s
+                    while IFS= read -r -d '' nfull; do
+                        n="${nfull#"${t%/}/"}"
                         [ -n "$n" ] || continue
-                        f="$t/$n"; [ -d "$f" ] && s="directory" || s="file"
+                        f="$t/$n"
+                        if [ -L "$f" ]; then s="symlink"; elif [ -d "$f" ]; then s="directory"; else s="file"; fi
                         entries="$(jq -cn --argjson arr "$entries" --arg name "$n" --arg type "$s" '$arr + [{name:$name,type:$type}]')"
-                    done < <(ls -1A "$t" 2>/dev/null | sort)
+                    done < <(find "$t" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | LC_ALL=C sort -z)
                     local r; r="$(jq -cn --arg path "$t" --argjson entries "$entries" '{path:$path,entries:$entries}')"
                     send_json 200 "$r";;
                 /files/read)
                     local t e; t="$(resolve_path "$(get_query_val 'path')")"; e="$(get_query_val 'encoding')"; [ -z "$e" ] && e="text"
+                    case "$e" in text|base64) ;; *) send_error 400 "encoding harus text atau base64"; exit 0;; esac
                     is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
                     [ -f "$t" ] || { send_error 400 "bukan file"; exit 0; }
-                    if [ "$e" = "base64" ]; then local c; c="$(base64 -w0 "$t")"; send_json 200 "{\"path\":\"$(printf '%s' "$t" | json_escape)\",\"encoding\":\"base64\",\"content\":\"$c\"}"; else local c; c="$(cat "$t")"; c="${c//\\/\\\\}"; c="${c//\"/\\\"}"; c="${c//$'\n'/\\n}"; send_json 200 "{\"path\":\"$(printf '%s' "$t" | json_escape)\",\"encoding\":\"text\",\"content\":\"$c\"}"; fi;;
+                    if [ "$e" = "base64" ]; then
+                        local c r; c="$(base64 -w0 "$t")"
+                        r="$(jq -cn --arg path "$t" --arg content "$c" '{path:$path,encoding:"base64",content:$content}')"
+                        send_json 200 "$r"
+                    else
+                        local c trunc=false r; c="$(cat "$t"; printf x)"; c="${c%x}"
+                        if [ "${#c}" -gt "$MAX_OUTPUT_CHARS" ]; then c="${c:0:$MAX_OUTPUT_CHARS}"; trunc=true; fi
+                        r="$(jq -cn --arg path "$t" --arg content "$c" --argjson truncated "$trunc" '{path:$path,encoding:"text",content:$content,truncated:$truncated}' 2>/dev/null)"
+                        if [ -z "$r" ]; then
+                            local clean; clean="$(printf '%s' "$c" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null)"
+                            r="$(jq -cn --arg path "$t" --arg content "$clean" --argjson truncated "$trunc" '{path:$path,encoding:"text",content:$content,truncated:$truncated}')"
+                        fi
+                        send_json 200 "$r"
+                    fi;;
                 /repo/status)
                     if [ -d "$SYSTEM_REPO_DIR/.git" ]; then
-                        local h r d; h="$(git -C "$SYSTEM_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"; r="$SYSTEM_REPO_URL"; d="false"; git -C "$SYSTEM_REPO_DIR" status --porcelain 2>/dev/null | grep -q . && d="true"
-                        send_json 200 "{\"exists\":true,\"is_git\":true,\"repo_dir\":\"$(printf '%s' "$SYSTEM_REPO_DIR" | json_escape)\",\"branch\":\"$(printf '%s' "$SYSTEM_REPO_BRANCH" | json_escape)\",\"head\":\"$h\",\"remote_url\":\"$(printf '%s' "$r" | json_escape)\",\"dirty\":$d}"
+                        local h r d br; h="$(git -C "$SYSTEM_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"; r="$SYSTEM_REPO_URL"; d="false"
+                        if git -C "$SYSTEM_REPO_DIR" status --porcelain 2>/dev/null | grep -q .; then d="true"; fi
+                        br="$(git -C "$SYSTEM_REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"; [ "$br" = "HEAD" ] && br="detached@$h"
+                        send_json 200 "{\"exists\":true,\"is_git\":true,\"repo_dir\":\"$(printf '%s' "$SYSTEM_REPO_DIR" | json_escape)\",\"branch\":\"$(printf '%s' "$br" | json_escape)\",\"head\":\"$h\",\"remote_url\":\"$(printf '%s' "$r" | json_escape)\",\"dirty\":$d}"
                     else send_json 200 "{\"exists\":false,\"is_git\":false,\"repo_dir\":\"$(printf '%s' "$SYSTEM_REPO_DIR" | json_escape)\"}"; fi;;
                 /repo/projects)
                     if [ ! -d "$SYSTEM_REPO_DIR" ]; then send_json 200 '{"repo_dir":"","count":0,"projects":[]}'; exit 0; fi
                     local projects="[]" d e t r
-                    for d in "$SYSTEM_REPO_DIR" "$SYSTEM_REPO_DIR"/*/ "$SYSTEM_REPO_DIR"/*/*/; do
+                    for d in "$SYSTEM_REPO_DIR"/*/ "$SYSTEM_REPO_DIR"/*/*/; do
                         [ -d "$d" ] || continue
                         e="$(basename "$d")"; [ "$e" = ".git" ] && continue
                         t="$(detect_project "$d")" || continue
@@ -280,11 +614,14 @@ handle() {
                     r="$(jq -cn --arg repo_dir "$SYSTEM_REPO_DIR" --argjson count "$count" --argjson projects "$projects" '{repo_dir:$repo_dir,count:$count,projects:$projects}')"
                     send_json 200 "$r";;
                 /repo/logs)
-                    local pr li lp c; pr="$(get_query_val 'project')"; li="$(get_query_val 'lines')"; [ -z "$li" ] && li=200; lp="$SYSTEM_REPO_DIR/.system-server/logs/$(printf '%s' "$pr" | tr '/' '-').log"
+                    local pr li lp c; pr="$(normalize_project "$(get_query_val 'project')")"; li="$(get_query_val 'lines')"; [ -z "$li" ] && li=200
                     case "$li" in ''|*[!0-9]*) li=200;; esac
-                    case "$pr" in ""|/*|..|../*|*/../*|*/..) send_error 400 "project tidak valid"; exit 0;; esac
+                    [ "$li" -gt 10000 ] && li=10000
+                    case "$pr" in ""|/*|..|../*|*/../*|*/..|.) send_error 400 "project tidak valid"; exit 0;; esac
+                    lp="$SYSTEM_REPO_DIR/.system-server/logs/$(project_key "$pr").log"
+                    [ -f "$lp" ] || lp="$SYSTEM_REPO_DIR/.system-server/logs/$(legacy_project_key "$pr").log"
                     [ -f "$lp" ] || { send_error 404 "log tidak ditemukan"; exit 0; }
-                    c="$(tail -n "$li" "$lp")"
+                    c="$(tail -n "$li" "$lp"; printf x)"; c="${c%x}"
                     local r; r="$(jq -cn --arg project "$pr" --arg content "$c" '{project:$project,content:$content}')"
                     send_json 200 "$r";;
                 *) send_error 404 "route tidak ditemukan: $METHOD $REQ_PATH";;
@@ -293,86 +630,152 @@ handle() {
             case "$REQ_PATH" in
                 /exec)
                     local c w ti
-                    c="$(json_get '"command"' "")"; [ -z "$c" ] && c="$(json_get '"cmd"' "")"
-                    w="$(json_get '"cwd"' "$WORKSPACE_DIR")"; [ -z "$w" ] && w="$WORKSPACE_DIR"
+                    c="$(json_get '"command"' "")"; [ -n "$c" ] || c="$(json_get '"cmd"' "")"
+                    [ -n "$c" ] || { send_error 400 "field 'command' wajib diisi"; exit 0; }
+                    w="$(json_get '"cwd"' "$WORKSPACE_DIR")"; w="$(resolve_path "$w")"
+                    [ -d "$w" ] || { send_error 400 "cwd tidak ditemukan: $w"; exit 0; }
                     ti="$(json_get '"timeout"' "120")"
                     case "$ti" in ''|*[!0-9]*) send_error 400 "timeout harus berupa angka"; exit 0;; esac
-                    local r; r="$(run_cmd "$c" "$w" "$ti")"; send_json 200 "$r";;
+                    local r; r="$(run_cmd "$c" "$w" "$ti")"; [ -n "$r" ] || { send_error 500 "gagal menjalankan perintah"; exit 0; }; send_json 200 "$r";;
                 /run)
-                    local l c w ti
+                    local l c w ti ext tf r
                     l="$(json_get '"language"' "python")"
-                    c="$(jq -r '.code // ""' <<<"$BODY" 2>/dev/null)"
-                    w="$(json_get '"cwd"' "$WORKSPACE_DIR")"; [ -z "$w" ] && w="$WORKSPACE_DIR"
+                    case "$l" in python|python3) ext="py";; node) ext="js";; bash|sh|shell) ext="sh";; *) send_error 400 "language tidak didukung: $l"; exit 0;; esac
+                    printf '%s' "$BODY" | jq -e 'has("code") and (.code | type == "string")' >/dev/null 2>&1 || { send_error 400 "field 'code' wajib berupa string"; exit 0; }
+                    c="$(jq -r '.code' <<<"$BODY" 2>/dev/null; printf x)"; c="${c%x}"; c="${c%$'\n'}"
+                    w="$(json_get '"cwd"' "$WORKSPACE_DIR")"; w="$(resolve_path "$w")"
+                    [ -d "$w" ] || { send_error 400 "cwd tidak ditemukan: $w"; exit 0; }
                     ti="$(json_get '"timeout"' "120")"
                     case "$ti" in ''|*[!0-9]*) send_error 400 "timeout harus berupa angka"; exit 0;; esac
-                    ensure_runtime "$l"
-                    local tf="/tmp/run_$$.${l}"; printf '%s' "$c" > "$tf"
-                    local r
-                    case "$l" in python|python3) r="$(run_cmd "python3 $tf" "$w" "$ti")";; node) ensure_runtime node; r="$(run_cmd "node $tf" "$w" "$ti")";; bash|sh|shell) r="$(run_cmd "bash $tf" "$w" "$ti")";; *) send_error 400 "language tidak didukung: $l"; rm -f "$tf"; exit 0;; esac
-                    rm -f "$tf"; send_json 200 "$r";;
+                    ensure_runtime "$l" || { send_error 502 "runtime $l tidak tersedia"; exit 0; }
+                    tf="$(mktemp "/tmp/run_XXXXXXXX.${ext}")"; printf '%s' "$c" > "$tf"
+                    case "$l" in python|python3) r="$(run_cmd "python3 $tf" "$w" "$ti")";; node) r="$(run_cmd "node $tf" "$w" "$ti")";; *) r="$(run_cmd "bash $tf" "$w" "$ti")";; esac
+                    rm -f "$tf"; [ -n "$r" ] || { send_error 500 "gagal menjalankan kode"; exit 0; }; send_json 200 "$r";;
                 /files/write)
-                    local t c e a
-                    t="$(json_get '"path"' "")"; c="$(jq -r '.content // ""' <<<"$BODY" 2>/dev/null)"
-                    e="$(json_get '"encoding"' "text")"; [ -z "$e" ] && e="text"
-                    a="$(json_get '"append"' "false")"; t="$(resolve_path "$t")"
+                    local t_raw c e a t tmpw
+                    t_raw="$(json_get '"path"' "")"; [ -n "$t_raw" ] || { send_error 400 "field 'path' wajib diisi"; exit 0; }
+                    printf '%s' "$BODY" | jq -e 'has("content") and (.content | type == "string")' >/dev/null 2>&1 || { send_error 400 "field 'content' wajib berupa string"; exit 0; }
+                    c="$(jq -r '.content' <<<"$BODY" 2>/dev/null; printf x)"; c="${c%x}"; c="${c%$'\n'}"
+                    e="$(json_get '"encoding"' "text")"; case "$e" in text|base64) ;; *) send_error 400 "encoding harus text atau base64"; exit 0;; esac
+                    a="$(json_get '"append"' "false")"; t="$(resolve_path "$t_raw")"
                     is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
-                    mkdir -p "$(dirname "$t")"
-                    if [ "$e" = "base64" ]; then printf '%s' "$c" | base64 -d > "$t" 2>/dev/null || { send_error 400 "base64 invalid"; exit 0; }; else [ "$a" = "true" ] && printf '%s' "$c" >> "$t" || printf '%s' "$c" > "$t"; fi
+                    [ ! -d "$t" ] || { send_error 400 "path adalah direktori"; exit 0; }
+                    mkdir -p "$(dirname "$t")" 2>/dev/null || { send_error 500 "gagal membuat direktori tujuan"; exit 0; }
+                    if [ "$e" = "base64" ]; then
+                        tmpw="$(mktemp /tmp/write_XXXXXX)"
+                        if ! printf '%s' "$c" | base64 -d > "$tmpw" 2>/dev/null; then rm -f "$tmpw"; send_error 400 "base64 invalid"; exit 0; fi
+                        if [ "$a" = "true" ]; then cat "$tmpw" >> "$t" 2>/dev/null || { rm -f "$tmpw"; send_error 500 "gagal menulis file"; exit 0; }
+                        else cat "$tmpw" > "$t" 2>/dev/null || { rm -f "$tmpw"; send_error 500 "gagal menulis file"; exit 0; }; fi
+                        rm -f "$tmpw"
+                    else
+                        if [ "$a" = "true" ]; then printf '%s' "$c" >> "$t" 2>/dev/null || { send_error 500 "gagal menulis file"; exit 0; }
+                        else printf '%s' "$c" > "$t" 2>/dev/null || { send_error 500 "gagal menulis file"; exit 0; }; fi
+                    fi
                     local s; s="$(stat -c %s "$t" 2>/dev/null || echo 0)"; send_json 200 "{\"written\":\"$(printf '%s' "$t" | json_escape)\",\"size\":$s}";;
                 /files/upload)
-                    local t; t="$(resolve_path "$(get_query_val 'path')")"; [ -z "$t" ] && t="$(resolve_path "$(get_query_val 'dest')")"; is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
-                    mkdir -p "$(dirname "$t")"; cat > "$t"; local s; s="$(stat -c %s "$t" 2>/dev/null || echo 0)"; send_json 200 "{\"written\":\"$(printf '%s' "$t" | json_escape)\",\"size\":$s}";;
+                    local p_raw t s
+                    p_raw="$(get_query_val 'path')"; [ -n "$p_raw" ] || p_raw="$(get_query_val 'dest')"
+                    [ -n "$p_raw" ] || { send_error 400 "query path wajib diisi"; exit 0; }
+                    t="$(resolve_path "$p_raw")"
+                    is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
+                    [ ! -d "$t" ] || { send_error 400 "path adalah direktori"; exit 0; }
+                    [ "$UPLOAD_CONTENT_LENGTH" -gt 0 ] || { send_error 400 "upload wajib Content-Length"; exit 0; }
+                    mkdir -p "$(dirname "$t")" 2>/dev/null || { send_error 500 "gagal membuat direktori tujuan"; exit 0; }
+                    if ! timeout -k 5 300 head -c "$UPLOAD_CONTENT_LENGTH" > "$t" 2>/dev/null; then rm -f "$t"; send_error 408 "upload tidak lengkap"; exit 0; fi
+                    s="$(stat -c %s "$t" 2>/dev/null || echo -1)"
+                    [ "$s" = "$UPLOAD_CONTENT_LENGTH" ] || { rm -f "$t"; send_error 408 "upload tidak lengkap"; exit 0; }
+                    send_json 200 "{\"written\":\"$(printf '%s' "$t" | json_escape)\",\"size\":$s}";;
                 /files/mkdir)
-                    local t; t="$(resolve_path "$(json_get '"path"' "")")"; is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
-                    mkdir -p "$t"; send_json 200 "$(stat_info "$t")";;
+                    local p_raw t; p_raw="$(json_get '"path"' "")"; [ -n "$p_raw" ] || { send_error 400 "field 'path' wajib diisi"; exit 0; }
+                    t="$(resolve_path "$p_raw")"; is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
+                    mkdir -p "$t" 2>/dev/null || { send_error 500 "gagal membuat direktori"; exit 0; }
+                    send_json 200 "$(stat_info "$t")";;
                 /files/delete)
-                    local t r; t="$(resolve_path "$(json_get '"path"' "")")"; r="$(json_get '"recursive"' "false")"; [ -z "$r" ] && r="false"; is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
-                    [ -d "$t" ] && [ "$r" != "true" ] && { send_error 400 "direktori, gunakan recursive:true"; exit 0; }
-                    rm -rf "$t"; send_json 200 "{\"deleted\":\"$(printf '%s' "$t" | json_escape)\"}";;
+                    local p_raw t r canon
+                    p_raw="$(json_get '"path"' "")"; [ -n "$p_raw" ] || { send_error 400 "field 'path' wajib diisi"; exit 0; }
+                    r="$(json_get '"recursive"' "false")"; [ -z "$r" ] && r="false"
+                    t="$(resolve_path "$p_raw")"
+                    while [ "${#t}" -gt 1 ] && [ "${t}" != "${t%/}" ]; do t="${t%/}"; done
+                    is_allowed_root "$t" || { send_error 403 "path di luar ALLOWED_ROOTS"; exit 0; }
+                    canon="$(canonical_path "$t")"
+                    case "$canon" in /|"$(canonical_path "$WORKSPACE_DIR")"|"$(canonical_path "$SYSTEM_REPO_DIR")") send_error 400 "path tidak boleh dihapus"; exit 0;; esac
+                    { [ -e "$t" ] || [ -L "$t" ]; } || { send_error 404 "path tidak ditemukan"; exit 0; }
+                    if [ -d "$t" ] && [ ! -L "$t" ] && [ "$r" != "true" ]; then send_error 400 "direktori, gunakan recursive:true"; exit 0; fi
+                    rm -rf "$t" 2>/dev/null || { send_error 500 "gagal menghapus path"; exit 0; }
+                    send_json 200 "{\"deleted\":\"$(printf '%s' "$t" | json_escape)\"}";;
                 /repo/sync)
                     local b f; b="$(json_get '"branch"' "$SYSTEM_REPO_BRANCH")"; f="$(json_get '"force"' "false")"; [ "$f" = "true" ] && f="1" || f="0"; repo_sync "$b" "$f";;
                 /repo/run)
-                    local p c m ti id
-                    p="$(json_get '"project"' "")"; [ -z "$p" ] && { send_error 400 "field 'project' wajib diisi"; exit 0; }
+                    local p c m ti rc repo_canon
+                    p="$(json_get '"project"' "")"; [ -n "$p" ] || { send_error 400 "field 'project' wajib diisi"; exit 0; }
+                    p="$(normalize_project "$p")"
                     c="$(json_get '"command"' "")"
                     m="$(json_get '"mode"' "auto")"
+                    case "$m" in auto|background|foreground) ;; *) send_error 400 "mode harus auto, background, atau foreground"; exit 0;; esac
                     ti="$(json_get '"timeout"' "120")"
                     case "$ti" in ''|*[!0-9]*) send_error 400 "timeout harus berupa angka"; exit 0;; esac
-                    case "$p" in ""|/*|..|../*|*/../*|*/..) send_error 400 "project tidak valid"; exit 0;; esac
+                    case "$p" in ""|/*|..|../*|*/../*|*/..|.) send_error 400 "project tidak valid"; exit 0;; esac
                     local pd; pd="$(canonical_path "$SYSTEM_REPO_DIR/$p")"
-                    case "$pd" in "$SYSTEM_REPO_DIR"|"$SYSTEM_REPO_DIR"/*) ;; *) send_error 400 "project di luar repo"; exit 0;; esac
+                    repo_canon="$(canonical_path "$SYSTEM_REPO_DIR")"
+                    [ "$pd" != "$repo_canon" ] || { send_error 400 "root repo bukan project yang bisa dijalankan"; exit 0; }
+                    case "$pd" in "$repo_canon"/*) ;; *) send_error 400 "project di luar repo"; exit 0;; esac
                     [ -d "$pd" ] || { send_error 404 "project tidak ditemukan: $p"; exit 0; }
                     if [ -n "$c" ]; then
+                        PROJECT_RUN_COMMAND="$c"
+                        if [ "$m" = "background" ]; then
+                            start_project_background "$p" "$pd"; rc=$?
+                            if [ "$rc" = "2" ]; then send_json 409 "$(jq -cn --arg project "$p" --argjson pid "$PROJECT_PID" '{error:"project sudah berjalan",project:$project,pid:$pid}')"; exit 0; fi
+                            [ "$rc" = "0" ] || { send_error 500 "gagal menjalankan project"; exit 0; }
+                            local r; r="$(jq -cn --arg project "$p" --arg pid "$PROJECT_PID" --arg log_path "$PROJECT_LOG" --arg command "$PROJECT_RUN_COMMAND" \
+                                '{mode:"background",project:$project,pid:($pid|tonumber),log_path:$log_path,command:$command}')"
+                            send_json 200 "$r"; exit 0
+                        fi
                         local r; r="$(run_cmd "$c" "$pd" "$ti")"
                         r="$(jq -cn --argjson r "$r" --arg mode foreground --arg project "$p" '$r + {mode:$mode,project:$project}')"
                         send_json 200 "$r"; exit 0
                     fi
                     resolve_project_command "$pd" || { send_error 400 "tidak ada perintah jalan untuk project ini"; exit 0; }
-                    if [ "$m" = "background" ] || [ "$m" = "auto" ]; then
-                        start_project_background "$p" "$pd" || { send_error 500 "gagal menjalankan project"; exit 0; }
-                        local r; r="$(jq -cn --arg project "$p" --arg pid "$PROJECT_PID" --arg log_path "$PROJECT_LOG" --arg command "$PROJECT_RUN_COMMAND" \
-                            '{mode:"background",project:$project,pid:($pid|tonumber),log_path:$log_path,command:$command}')"
-                        send_json 200 "$r"
-                    else
+                    if [ "$m" = "foreground" ]; then
                         local r; r="$(run_cmd "$PROJECT_RUN_COMMAND" "$pd" "$ti")"
                         r="$(jq -cn --argjson r "$r" --arg mode foreground --arg project "$p" '$r + {mode:$mode,project:$project}')"
                         send_json 200 "$r"
+                    else
+                        start_project_background "$p" "$pd"; rc=$?
+                        if [ "$rc" = "2" ]; then send_json 409 "$(jq -cn --arg project "$p" --argjson pid "$PROJECT_PID" '{error:"project sudah berjalan",project:$project,pid:$pid}')"; exit 0; fi
+                        [ "$rc" = "0" ] || { send_error 500 "gagal menjalankan project"; exit 0; }
+                        local r; r="$(jq -cn --arg project "$p" --arg pid "$PROJECT_PID" --arg log_path "$PROJECT_LOG" --arg command "$PROJECT_RUN_COMMAND" \
+                            '{mode:"background",project:$project,pid:($pid|tonumber),log_path:$log_path,command:$command}')"
+                        send_json 200 "$r"
                     fi;;
                 /repo/stop)
-                    local pid project pf
+                    local pid project found fpid rest fpath pf out
                     pid="$(json_get '"pid"' "")"
-                    project="$(json_get '"project"' "")"
-                    if [ -z "$pid" ] && [ -n "$project" ]; then
-                        case "$project" in ""|/*|..|../*|*/../*|*/..) send_error 400 "project tidak valid"; exit 0;; esac
-                        pf="$SYSTEM_REPO_DIR/.system-server/pids/$(printf '%s' "$project" | tr '/' '-').pid"
-                        [ -f "$pf" ] && pid="$(cat "$pf")"
+                    project="$(normalize_project "$(json_get '"project"' "")")"
+                    if [ -n "$project" ]; then
+                        case "$project" in /*|..|../*|*/../*|*/..|.) send_error 400 "project tidak valid"; exit 0;; esac
+                        if ! found="$(find_project_pid "$project")"; then
+                            rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$(project_key "$project").pid" "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "$project").pid"
+                            send_error 404 "project tidak sedang berjalan"; exit 0
+                        fi
+                        fpid="${found%% *}"; rest="${found#* }"; fpath="${rest#* }"
+                        if [ -n "$pid" ] && [ "$pid" != "$fpid" ]; then send_error 404 "pid tidak cocok dengan project"; exit 0; fi
+                    else
+                        case "$pid" in ''|*[!0-9]*) send_error 400 "field 'pid' atau 'project' wajib diisi"; exit 0;; esac
+                        found=""
+                        for pf in "$SYSTEM_REPO_DIR"/.system-server/pids/*.pid; do
+                            [ -f "$pf" ] || continue
+                            out="$(read_pidfile "$pf")" || continue
+                            if [ "${out%% *}" = "$pid" ]; then found="$out $pf"; break; fi
+                        done
+                        [ -n "$found" ] || { send_error 404 "pid tidak dikenal"; exit 0; }
+                        fpid="${found%% *}"; rest="${found#* }"; fpath="${rest#* }"
                     fi
-                    case "$pid" in ''|*[!0-9]*) send_error 404 "PID/project tidak ditemukan"; exit 0;; esac
-                    kill "$pid" 2>/dev/null || true
-                    sleep 1
-                    kill -9 "$pid" 2>/dev/null || true
-                    [ -n "$project" ] && rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$(printf '%s' "$project" | tr '/' '-').pid"
-                    send_json 200 "{\"stopped\":true}";;
+                    if kill_project_pid "$fpid"; then
+                        rm -f "$fpath"
+                        send_json 200 "{\"stopped\":true,\"pid\":$fpid}"
+                    else
+                        send_error 500 "proses tidak berhenti"
+                    fi;;
                 *) send_error 404 "route tidak ditemukan: $METHOD $REQ_PATH";;
             esac;;
         *) send_error 405 "metode tidak didukung: $METHOD";;

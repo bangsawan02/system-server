@@ -39,7 +39,8 @@ curl -s -X POST http://localhost:8000/repo/run \
 ```
 
 Env: `GATEWAY_HOST` (default `0.0.0.0`), `GATEWAY_PORT` (default `5055`),
-`OPENCODE_UPSTREAM` (default `http://127.0.0.1:4096`).
+`OPENCODE_UPSTREAM` (default `http://127.0.0.1:4096`),
+`GATEWAY_MAX_BODY_MB` (default `64`).
 
 Binary di folder `opencode/` ini sengaja dikecualikan dari `git clean` saat
 sync paksa (`force`) di `repo-sync.sh`, dan tidak ikut ter-commit ke git.

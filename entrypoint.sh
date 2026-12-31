@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Entrypoint system-server (shell-only)
-# 1. Siapkan token dan sync repo project
-# 2. Nyalakan SSHD (opsional)
-# 3. Nyalakan dockerd di dalam container (opsional, butuh privileged)
-# 4. Jalankan system-server.sh lewat socat (satu proses per koneksi HTTP)
+# 1. Siapkan token
+# 2. Sync repo project dan auto-run project (opsional)
+# 3. Nyalakan SSHD (opsional)
+# 4. Nyalakan OpenCode (opsional, bila binary tersedia) dan awasi restart-nya
+# 5. Jalankan system-server.sh lewat socat dan awasi prosesnya
 set -u
+
+# Perintah custom (mis. `docker run <image> bash`) dijalankan apa adanya.
+[ "$#" -gt 0 ] && exec "$@"
 
 TOKEN_FILE="${TOKEN_FILE:-/data/server-token}"
 . /app/repo-sync.sh
@@ -53,6 +57,7 @@ if [ "${START_SSHD:-1}" = "1" ]; then
     cp /data/authorized_keys /root/.ssh/authorized_keys
     chmod 600 /root/.ssh/authorized_keys
   fi
+  mkdir -p /etc/ssh/sshd_config.d
   cat > /etc/ssh/sshd_config.d/99-system-server.conf <<'EOF'
 PermitRootLogin yes
 EOF
@@ -64,81 +69,128 @@ EOF
     echo 'PasswordAuthentication no' >> /etc/ssh/sshd_config.d/99-system-server.conf
     echo "[entrypoint] sshd: password auth mati (ALLOW_NO_AUTH) — pakai authorized_keys"
   fi
-  mkdir -p /etc/ssh/sshd_config.d
   /usr/sbin/sshd && echo "[entrypoint] sshd berjalan" \
     || echo "[entrypoint] PERINGATAN: sshd gagal start" >&2
 else
   echo "[entrypoint] START_SSHD=0 — SSH dimatikan"
 fi
 
-# --- 4) OpenCode -------------------------------------------------------------
-if [ -z "${SERVER_TOKEN:-}" ]; then
-  echo "[entrypoint] ERROR: SERVER_TOKEN diperlukan untuk autentikasi OpenCode" >&2
-  exit 1
+# --- 4) OpenCode (opsional; API tetap jalan bila tidak tersedia) ------------
+OPENCODE_BIN="${OPENCODE_BIN:-$SYSTEM_REPO_DIR/projects/gateway/opencode/opencode}"
+OPENCODE_PID=""
+OPENCODE_WANTED=0
+OPENCODE_PASSWORD="${SERVER_TOKEN:-}"
+if [ -z "$OPENCODE_PASSWORD" ]; then
+  if [ "${ALLOW_NO_AUTH:-0}" = "1" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      OPENCODE_PASSWORD="$(openssl rand -hex 32 2>/dev/null)"
+    else
+      OPENCODE_PASSWORD="$(head -c 48 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    fi
+    [ -n "$OPENCODE_PASSWORD" ] && echo "[entrypoint] ALLOW_NO_AUTH=1: password OpenCode internal dibuat acak" >&2
+  else
+    echo "[entrypoint] ERROR: SERVER_TOKEN diperlukan untuk autentikasi OpenCode" >&2
+    exit 1
+  fi
 fi
 
 # Binary OpenCode disimpan di project gateway eksternal di repo hasil sync
 # ($SYSTEM_REPO_DIR/projects/gateway/opencode/), bukan di image. Taruh binary
 # resminya di sana, misal:
 #   curl -fsSL https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz | tar -xz -C "$SYSTEM_REPO_DIR/projects/gateway/opencode"
-OPENCODE_BIN="${OPENCODE_BIN:-$SYSTEM_REPO_DIR/projects/gateway/opencode/opencode}"
+start_opencode() {
+  mkdir -p /data/opencode
+  HOME=/data/opencode \
+  XDG_CONFIG_HOME=/data/opencode/config \
+  XDG_DATA_HOME=/data/opencode/data \
+  XDG_CACHE_HOME=/data/opencode/cache \
+  OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
+    "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
+    >/proc/1/fd/1 2>&1 &
+  OPENCODE_PID=$!
+  local i
+  for i in $(seq 1 30); do
+    if ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
+      return 1
+    fi
+    if curl -fsS --max-time 2 -u "opencode:${OPENCODE_PASSWORD}" \
+        http://127.0.0.1:4096/api/info -o /dev/null 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 if [ ! -x "$OPENCODE_BIN" ]; then
-  echo "[entrypoint] ERROR: binary OpenCode tidak ditemukan/di repo: $OPENCODE_BIN" >&2
-  exit 1
-fi
-
-mkdir -p /data/opencode
-echo "[entrypoint] Menyalakan OpenCode dari repo ($OPENCODE_BIN) di port internal 4096 ..."
-HOME=/data/opencode \
-XDG_CONFIG_HOME=/data/opencode/config \
-XDG_DATA_HOME=/data/opencode/data \
-XDG_CACHE_HOME=/data/opencode/cache \
-OPENCODE_SERVER_PASSWORD="$SERVER_TOKEN" \
-  "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
-  >/proc/1/fd/1 2>&1 &
-OPENCODE_PID=$!
-
-opencode_ready=0
-for i in $(seq 1 30); do
-  if ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
-    echo "[entrypoint] ERROR: OpenCode berhenti saat startup" >&2
-    exit 1
-  fi
-  if curl -fsS --max-time 2 -u "opencode:${SERVER_TOKEN}" \
-      http://127.0.0.1:4096/api/info -o /dev/null 2>/dev/null; then
-    opencode_ready=1
-    break
-  fi
-  sleep 1
-done
-
-if [ "$opencode_ready" != "1" ]; then
-  echo "[entrypoint] ERROR: OpenCode tidak siap dalam 30 detik" >&2
-  exit 1
-fi
-echo "[entrypoint] OpenCode siap; akses melalui http://localhost:4096/"
-
-# --- 5) Docker-in-Docker (butuh --privileged) -------------------------------
-if [ "${START_DOCKERD:-0}" = "1" ]; then
-  if docker info >/dev/null 2>&1; then
-    echo "[entrypoint] Docker sudah bisa diakses"
+  echo "[entrypoint] PERINGATAN: binary OpenCode tidak ditemukan: $OPENCODE_BIN — OpenCode dilewati, API tetap dijalankan" >&2
+elif [ -z "$OPENCODE_PASSWORD" ]; then
+  echo "[entrypoint] PERINGATAN: password OpenCode tidak tersedia — OpenCode dilewati, API tetap dijalankan" >&2
+else
+  echo "[entrypoint] Menyalakan OpenCode dari repo ($OPENCODE_BIN) di port internal 4096 ..."
+  if start_opencode; then
+    OPENCODE_WANTED=1
+    echo "[entrypoint] OpenCode siap; akses melalui http://localhost:4096/"
   else
-    echo "[entrypoint] Menyalakan dockerd (log: /data/dockerd.log) ..."
-    dockerd --storage-driver=vfs \
-      --host=unix:///var/run/docker.sock \
-      --host=tcp://127.0.0.1:2375 \
-      > /data/dockerd.log 2>&1 &
-    for i in $(seq 1 30); do
-      docker info >/dev/null 2>&1 && break
+    echo "[entrypoint] PERINGATAN: OpenCode gagal start; API tetap dijalankan tanpa OpenCode" >&2
+    [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null
+    OPENCODE_PID=""
+  fi
+fi
+
+# --- 5) Auto-sync repo secara berkala (background) ---------------------
+if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
+  (
+    # Tunggu API system-server siap baru mulai memanggil /repo/sync.
+    for i in $(seq 1 60); do
+      if curl -fsS "http://127.0.0.1:${PORT:-8000}/healthz" >/dev/null 2>&1; then break; fi
       sleep 1
     done
-    docker info >/dev/null 2>&1 \
-      && echo "[entrypoint] dockerd berjalan" \
-      || echo "[entrypoint] PERINGATAN: dockerd belum siap, cek /data/dockerd.log" >&2
-  fi
+    while true; do
+      sleep "${AUTO_SYNC_INTERVAL:-300}"
+      [ -n "${SERVER_TOKEN:-}" ] || [ "${ALLOW_NO_AUTH:-0}" = "1" ] || continue
+      auth=()
+      [ -n "${SERVER_TOKEN:-}" ] && auth=(-H "Authorization: Bearer ${SERVER_TOKEN}")
+      resp="$(curl -fsS -X POST "http://127.0.0.1:${PORT:-8000}/repo/sync" \
+        "${auth[@]}" -H 'Content-Type: application/json' -d '{}' 2>/dev/null)" || continue
+      head="$(printf '%s' "$resp" | jq -r '.head // empty' 2>/dev/null)"
+      [ -n "$head" ] || continue
+      head_file="/data/.system-server-sync-head"
+      old="$(cat "$head_file" 2>/dev/null || echo '')"
+      if [ "$head" != "$old" ]; then
+        printf '%s' "$head" > "$head_file"
+        echo "[auto-sync] repo berubah ($head), menjalankan project baru"
+        /app/system-server.sh --auto-run-projects || true
+      fi
+    done
+  ) &
 fi
 
-# --- 6) Jalankan system-server.sh lewat socat -------------------------------
-echo "[entrypoint] exec system-server.sh via socat di port ${PORT:-8000}"
-exec socat "TCP-LISTEN:${PORT:-8000},bind=${HOST:-0.0.0.0},fork,reuseaddr" \
-    EXEC:/app/system-server.sh
+# --- 6) Jalankan system-server.sh lewat socat (diawasi) ---------------------
+echo "[entrypoint] Menjalankan system-server.sh via socat di port ${PORT:-8000} (supervisor)"
+socat "TCP-LISTEN:${PORT:-8000},bind=${HOST:-0.0.0.0},fork,reuseaddr" \
+    EXEC:/app/system-server.sh &
+SOCAT_PID=$!
+
+trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
+
+while kill -0 "$SOCAT_PID" 2>/dev/null; do
+  if [ "$OPENCODE_WANTED" = "1" ] && { [ -z "$OPENCODE_PID" ] || ! kill -0 "$OPENCODE_PID" 2>/dev/null; }; then
+    echo "[entrypoint] OpenCode berhenti, mencoba restart ..."
+    OPENCODE_PID=""
+    sleep 2
+    if start_opencode; then
+      echo "[entrypoint] OpenCode berjalan lagi"
+    else
+      echo "[entrypoint] PERINGATAN: restart OpenCode gagal; coba lagi setelah jeda" >&2
+      [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null
+      OPENCODE_PID=""
+      sleep 5
+    fi
+  fi
+  sleep 2
+done
+
+wait "$SOCAT_PID" 2>/dev/null
+echo "[entrypoint] ERROR: socat berhenti" >&2
+exit 1

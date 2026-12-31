@@ -3,8 +3,10 @@
 #
 # Catatan:
 # - Dengan network_mode host, `ports:` diabaikan — semua port bind langsung
-#   ke host: API di SERVER_PORT host (default 8000), SSHD di port 22 host
-#   (bisa bentrok dengan SSH host).
+#   ke host: API di port 8000 host (PORT container), SSHD di port 22 host
+#   (bisa bentrok dengan SSH host), gateway 5055, dan OpenCode 4096.
+#   Karena bind aplikasi di dalam container adalah 0.0.0.0, port-port itu
+#   ikut terekspos ke interface host — lindungi dengan firewall bila perlu.
 # - File ini butuh Docker Compose >= 2.24 untuk syntax !override.
 services:
   system-server:
