@@ -9,7 +9,11 @@ proxy kecil ini duduk di PORT:
   - path absolut UI OpenCode (/_assets/, /icons/, /api/, /event, /global,
     /pty, /site.webmanifest, /favicon.ico) dengan Referer /oc
                           -> gateway 127.0.0.1:5055
-  - semua rute lain      -> system-server internal 127.0.0.1:8001
+  - route UI dikenal (/automations, /settings, /connect, /components,
+    /new-session, /server/<server>/session/<id>) -> gateway (selalu,
+    tak tergantung cookie; "/" tetap diputuskan cookie)
+  - path system (/info, /files/*, /repo/*, dst) -> system-server 8001
+  - selain itu            -> 404 (bukan route UI; jangan teruskan ke SPA)
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
 user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
 browser tanpa token query. Rute system-server tetap dicek token oleh
@@ -52,6 +56,25 @@ def _is_system_path(path):
     return path in SYSTEM_PATHS or path.startswith(SYSTEM_PREFIXES)
 
 
+# Route dokumen yang dikenal router UI OpenCode (parser di bundle UI):
+# "/" (home), /automations, /settings, /connect, /components,
+# /new-session, /server/<server>/session/<id> — segmen sesudahnya bebas.
+# Path lain BUKAN route UI: meneruskannya ke SPA memicu error router
+# "Unrecognised route!" (mis. /xray), jadi balas 404 di _handle.
+UI_FIRST_SEGMENTS = {"automations", "settings", "connect", "components", "new-session"}
+
+
+def _is_ui_path(path):
+    if path in ("", "/"):
+        return True
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return True
+    if parts[0] in UI_FIRST_SEGMENTS:
+        return True
+    return parts[0] == "server" and len(parts) >= 4 and parts[2] == "session"
+
+
 class BadRequest(Exception):
     pass
 
@@ -73,6 +96,11 @@ def _gateway_path(raw_path, headers):
             matched = path == prefix or path.startswith(prefix + "/")
         if matched:
             break
+    if path != "/" and _is_ui_path(path):
+        # Route dokumen UI dikenal: selalu gateway (deep-link/refresh
+        # tanpa cookie oc=1 tetap sampai ke UI). "/" dikecualikan karena
+        # ambigu dengan halaman status system-server.
+        return True
     if not matched and "oc=1" in (headers.get("Cookie") or ""):
         # Cookie OpenCode menang, kecuali path API system-server eksplisit
         # atau request membawa token system-server (Bearer/X-Access-Token/token=).
@@ -86,10 +114,10 @@ def _gateway_path(raw_path, headers):
         elif _auth or _tok:
             matched = False
         else:
-            matched = True
+            matched = _is_ui_path(path)
     if not matched:
         referer = urlsplit(headers.get("Referer", ""))
-        matched = referer.path == "/oc" or referer.path.startswith("/oc/")
+        matched = (referer.path == "/oc" or referer.path.startswith("/oc/")) and _is_ui_path(path)
     return matched
 
 
@@ -312,8 +340,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not is_up:
                     self.path = "/oc" + pth + (("?" + parsed.query) if parsed.query else "")
             self._proxy(GATEWAY_PORT)
-        else:
+        elif _is_system_path(_pth):
             self._proxy(SYSTEM_PORT)
+        else:
+            # Bukan route UI dikenal, bukan upstream, bukan route system:
+            # 404 eksplisit, jangan teruskan ke SPA (error router UI).
+            self._send_json(404, {"error": f"route tidak ditemukan: {self.command} {_pth}"})
 
     do_GET = _handle
     do_POST = _handle
