@@ -1,0 +1,21 @@
+# Paket Python tambahan untuk KODE yang kamu jalankan lewat /run dan /exec.
+# Server sendiri hanya pakai Python stdlib, jadi tetap jalan walau file ini kosong.
+requests>=2.32
+httpx>=0.27
+aiohttp>=3.9
+beautifulsoup4>=4.12
+lxml>=5.0
+fastapi>=0.115
+uvicorn[standard]>=0.30
+flask>=3.0
+gunicorn>=22.0
+pydantic>=2.9
+websockets>=12.0
+pillow>=10.4
+numpy>=2.0
+pandas>=2.2
+psutil>=6.0
+PyYAML>=6.0
+python-dotenv>=1.0
+rich>=13.7
+tqdm>=4.66

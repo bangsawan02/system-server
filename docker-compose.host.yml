@@ -1,0 +1,12 @@
+# Override opsional: network_mode host (container berbagi jaringan host).
+# Pakai: docker compose -f docker-compose.yml -f docker-compose.host.yml up -d --build
+#
+# Catatan:
+# - Dengan network_mode host, `ports:` diabaikan — semua port bind langsung
+#   ke host: API di SERVER_PORT host (default 8000), SSHD di port 22 host
+#   (bisa bentrok dengan SSH host).
+# - File ini butuh Docker Compose >= 2.24 untuk syntax !override.
+services:
+  system-server:
+    network_mode: host
+    ports: !override []

@@ -1,0 +1,104 @@
+# ============================================================================
+# System Server — container MAKSIMAL
+#
+#   docker compose up -d --build
+#   docker compose logs -f
+#
+# Token: isi SERVER_TOKEN di .env (siapkan dengan `cp .env.example .env`),
+# atau kosongkan — token akan dibuat otomatis ke ./data/server-token:
+#   docker compose exec system-server cat /data/server-token
+#
+# PERINGATAN: privileged + cap ALL + seccomp/apparmor unconfined = setara
+# root penuh di host. Hanya untuk host/mesin yang memang kamu kontrol.
+# Jangan expose port ini ke internet tanpa firewall + reverse proxy HTTPS.
+# ============================================================================
+services:
+  system-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_GO: "${INSTALL_GO:-1}"
+        INSTALL_JAVA: "${INSTALL_JAVA:-1}"
+        INSTALL_RUST: "${INSTALL_RUST:-0}"
+        INSTALL_BROWSER: "${INSTALL_BROWSER:-0}"
+        INSTALL_PYTHON_PACKAGES: "${INSTALL_PYTHON_PACKAGES:-1}"
+    image: system-server:latest
+    container_name: system-server
+
+    # --- MAKSIMAL: semua kemampuan host -------------------------------------
+    privileged: true
+    cap_add:
+      - ALL
+    security_opt:
+      - apparmor=unconfined
+      - seccomp=unconfined
+      - label=disable
+    # devices:            # aktifkan bila perlu (butuh device ada di host)
+    #   - /dev/fuse:/dev/fuse
+
+    ports:
+      - "${HOST_PORT:-8000}:8000"     # HTTP API system server
+      - "${SSH_PORT:-2222}:22"        # SSH (dropbear/openssh bawaan)
+
+    environment:
+      SERVER_TOKEN: "${SERVER_TOKEN:-}"
+      ALLOW_NO_AUTH: "${ALLOW_NO_AUTH:-0}"
+      PORT: "8000"
+      HOST: "0.0.0.0"
+      WORKSPACE_DIR: "/workspace"
+      TOKEN_FILE: "/data/server-token"
+      START_SSHD: "${START_SSHD:-1}"
+      START_DOCKERD: "${START_DOCKERD:-0}"
+      ALLOW_PACKAGE_INSTALL: "${ALLOW_PACKAGE_INSTALL:-1}"
+      ALLOWED_ROOTS: "${ALLOWED_ROOTS:-}"
+      MAX_BODY_MB: "${MAX_BODY_MB:-64}"
+      MAX_FILE_READ_MB: "${MAX_FILE_READ_MB:-32}"
+      EXEC_TIMEOUT_SECONDS: "${EXEC_TIMEOUT_SECONDS:-120}"
+      EXEC_TIMEOUT_MAX_SECONDS: "${EXEC_TIMEOUT_MAX_SECONDS:-3600}"
+      # Repo yang di-sync server (clone/pull) lalu semua folder project di
+      # dalamnya bisa dijalankan lewat /repo/run. Kosongkan SYSTEM_REPO_URL
+      # di .env untuk menonaktifkan sync repo.
+      SYSTEM_REPO_URL: "${SYSTEM_REPO_URL:-https://github.com/bangsawan02/system-server.git}"
+      SYSTEM_REPO_BRANCH: "${SYSTEM_REPO_BRANCH:-main}"
+      SYSTEM_REPO_DIR: "/workspace/system-server-repo"
+      SYNC_REPO_ON_START: "${SYNC_REPO_ON_START:-1}"
+      REPO_SYNC_INTERVAL_SECONDS: "${REPO_SYNC_INTERVAL_SECONDS:-0}"
+      REPO_INSTALL_DEPS: "${REPO_INSTALL_DEPS:-1}"
+
+    volumes:
+      - ./workspace-data:/workspace
+      - ./data:/data
+      # Socket Docker host (client di dalam container bisa kontrol host Docker).
+      # Aktifkan bila START_DOCKERD=0 dan kamu mau akses Docker host:
+      # - /var/run/docker.sock:/var/run/docker.sock
+      # Akses SELURUH filesystem host (sangat berbahaya, khusus host sendiri):
+      # - /:/host:rw
+
+    # --- Tanpa batas resource (maksimal) -------------------------------------
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+      nproc: 65535
+    shm_size: "2gb"
+    tmpfs:
+      - /tmp:size=4g,mode=1777
+      - /run:size=512m
+    stdin_open: true
+    tty: true
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

@@ -1,0 +1,9 @@
+.env
+data/*
+!data/.gitkeep
+workspace-data/*
+!workspace-data/.gitkeep
+__pycache__/
+*.pyc
+.system-server/
+workspace-data/system-server-repo/
