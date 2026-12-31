@@ -18,7 +18,9 @@ Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
      GATEWAY_PORT (default 5055)
 """
 
+import gzip
 import http.client
+import zlib
 import os
 import re
 import sys
@@ -166,7 +168,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
 
-        headers = [(k, v) for k, v in self.headers.items() if k.lower() not in REQ_DROP]
+        _drop = REQ_DROP | ({"accept-encoding"} if upstream_port == GATEWAY_PORT else set())
+        headers = [(k, v) for k, v in self.headers.items() if k.lower() not in _drop]
         if body or self.command in ("POST", "PUT", "PATCH"):
             headers.append(("Content-Length", str(len(body))))
 
@@ -191,6 +194,14 @@ class Handler(BaseHTTPRequestHandler):
                 raw = resp.read()
             except (OSError, http.client.HTTPException):
                 raw = b""
+            _enc = (resp.getheader("Content-Encoding") or "").lower()
+            try:
+                if "gzip" in _enc:
+                    raw = gzip.decompress(raw)
+                elif "deflate" in _enc:
+                    raw = zlib.decompress(raw)
+            except Exception:
+                pass
             inject = (b"<script>try{var p=location.pathname;"
                       b"if(p==='/oc'||p.indexOf('/oc/')===0){history.replaceState(null,'',p.slice(3)+location.search+location.hash||'/')}"
                       b"document.cookie='oc=1;path=/;max-age=604800'}catch(e){}</script>")
@@ -200,7 +211,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = inject + raw
             self.send_response_only(resp.status, resp.reason)
             for key, value in resp.getheaders():
-                if key.lower() in RESP_DROP or key.lower() in ("content-length", "set-cookie"):
+                if key.lower() in RESP_DROP or key.lower() in ("content-length", "set-cookie", "content-encoding"):
                     continue
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(raw)))
