@@ -210,6 +210,7 @@ system-server/
 | `GH_TOKEN` | (kosong) | Token GitHub opsional untuk repo privat; jangan publish token |
 | `AUTO_SYNC_ENABLED` | `1` | Nyalakan loop sinkronisasi otomatis saat container hidup |
 | `AUTO_SYNC_INTERVAL` | `300` | Interval cek commit baru, dalam detik |
+| `EXTRA_PORTS` | (kosong) | Port tambahan di dalam container, comma-separated (contoh `443,8080,1080`) |
 
 ## Troubleshooting
 
@@ -219,3 +220,10 @@ system-server/
 - **Runtime tidak ter-install:** cek `RUNTIME_AUTO_INSTALL=1` dan log server. Server butuh akses internet untuk mengunduh Node.js/Go.
 - **Repo sync gagal:** cek koneksi GitHub dan log container; untuk repo privat pastikan `GH_TOKEN` valid.
 - **Proyek baru tidak muncul:** pastikan `AUTO_SYNC_ENABLED=1`, atau panggil manual `POST /repo/sync` lalu `POST /repo/run`. Loop otomatis hanya mendeteksi perubahan `head` GitHub; proyek yang sudah berjalan tidak diulang.
+- **Port tambahan (Xray, dll):** isi `EXTRA_PORTS="443,8080,1080"` di `.env`. Container akan menyalakan `socat` untuk setiap port. Untuk akses dari host lewat bridge network, tambahkan mapping satu kali di `docker-compose.override.yml` (atau pakai `docker-compose.host.yml` untuk `network_mode: host`), contoh:
+  ```yaml
+  ports:
+    - "127.0.0.1:443:443"
+    - "127.0.0.1:8080:8080"
+  ```
+  Setelah itu project proxy tinggal diletakkan di `projects/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/xray","mode":"background"}`.

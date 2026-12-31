@@ -59,6 +59,8 @@ services:
       AUTO_SYNC_INTERVAL: "${AUTO_SYNC_INTERVAL:-300}"
       # Path binary OpenCode di project gateway (default: $SYSTEM_REPO_DIR/projects/gateway/opencode/opencode).
       OPENCODE_BIN: "${OPENCODE_BIN:-}"
+      # Port tambahan yang dibuka di dalam container (misal Xray: 443,8080,1080).
+      EXTRA_PORTS: "${EXTRA_PORTS:-}"
 
     volumes:
       - ./workspace-data:/workspace

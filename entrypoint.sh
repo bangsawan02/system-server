@@ -147,6 +147,24 @@ else
   fi
 fi
 
+# --- 4b) Port tambahan dinamis (EXTRA_PORTS) ---------------------------
+# Contoh EXTRA_PORTS="443,8080,1080" -> socat meneruskan 0.0.0.0:<port>
+# ke localhost:<port> di dalam container. Berguna untuk project proxy
+# (Xray, v2ray, dll) yang bind ke localhost, tanpa harus edit docker-compose.
+if [ -n "${EXTRA_PORTS:-}" ]; then
+  (
+    IFS=',' read -ra _ports <<< "$EXTRA_PORTS"
+    for _port in "${_ports[@]}"; do
+      _port="$(printf '%s' "$_port" | tr -d '[:space:]')"
+      case "$_port" in ''|*[!0-9]*) continue;; esac
+      echo "[entrypoint] menyalakan port tambahan $_port -> localhost:$_port"
+      socat "TCP-LISTEN:${_port},bind=0.0.0.0,fork,reuseaddr" \
+          "TCP:localhost:${_port}" >/proc/1/fd/1 2>&1 &
+    done
+    wait
+  ) &
+fi
+
 # --- 5) Auto-sync repo secara berkala (background) ---------------------
 if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
   (
