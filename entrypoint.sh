@@ -170,7 +170,7 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
   (
     # Tunggu API system-server siap baru mulai memanggil /repo/sync.
     for i in $(seq 1 60); do
-      if curl -fsS "http://127.0.0.1:${PORT:-8000}/healthz" >/dev/null 2>&1; then break; fi
+      if curl -fsS "http://127.0.0.1:${SYSTEM_PORT:-8001}/healthz" >/dev/null 2>&1; then break; fi
       sleep 1
     done
     while true; do
@@ -178,7 +178,7 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
       [ -n "${SERVER_TOKEN:-}" ] || [ "${ALLOW_NO_AUTH:-0}" = "1" ] || continue
       auth=()
       [ -n "${SERVER_TOKEN:-}" ] && auth=(-H "Authorization: Bearer ${SERVER_TOKEN}")
-      resp="$(curl -fsS -X POST "http://127.0.0.1:${PORT:-8000}/repo/sync" \
+      resp="$(curl -fsS -X POST "http://127.0.0.1:${SYSTEM_PORT:-8001}/repo/sync" \
         "${auth[@]}" -H 'Content-Type: application/json' -d '{}' 2>/dev/null)" || continue
       head="$(printf '%s' "$resp" | jq -r '.head // empty' 2>/dev/null)"
       [ -n "$head" ] || continue
@@ -193,13 +193,19 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
   ) &
 fi
 
-# --- 6) Jalankan system-server.sh lewat socat (diawasi) ---------------------
-echo "[entrypoint] Menjalankan system-server.sh via socat di port ${PORT:-8000} (supervisor)"
-socat "TCP-LISTEN:${PORT:-8000},bind=${HOST:-0.0.0.0},fork,reuseaddr" \
+# --- 6) Jalankan system-server.sh lewat socat di port internal (diawasi) -----
+echo "[entrypoint] Menjalankan system-server.sh via socat di port internal ${SYSTEM_PORT:-8001} (supervisor)"
+socat "TCP-LISTEN:${SYSTEM_PORT:-8001},bind=127.0.0.1,fork,reuseaddr" \
     EXEC:/app/system-server.sh &
 SOCAT_PID=$!
 
-trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
+# --- 7) Front-proxy di port publish: /oc -> gateway:5055, lainnya -> system-server internal ---
+echo "[entrypoint] Menjalankan front-proxy di port publish ${PORT:-8000} (supervisor)"
+FRONT_PORT="${PORT:-8000}" SYSTEM_PORT="${SYSTEM_PORT:-8001}" GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
+python3 /app/front-proxy.py &
+FRONT_PID=$!
+
+trap 'kill "$SOCAT_PID" "$FRONT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
 
 while kill -0 "$SOCAT_PID" 2>/dev/null; do
   if [ "$OPENCODE_WANTED" = "1" ] && { [ -z "$OPENCODE_PID" ] || ! kill -0 "$OPENCODE_PID" 2>/dev/null; }; then
@@ -214,6 +220,13 @@ while kill -0 "$SOCAT_PID" 2>/dev/null; do
       OPENCODE_PID=""
       sleep 5
     fi
+  fi
+  if ! kill -0 "$FRONT_PID" 2>/dev/null; then
+    echo "[entrypoint] front-proxy berhenti, mencoba restart ..."
+    FRONT_PORT="${PORT:-8000}" SYSTEM_PORT="${SYSTEM_PORT:-8001}" GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
+    python3 /app/front-proxy.py &
+    FRONT_PID=$!
+    sleep 2
   fi
   sleep 2
 done

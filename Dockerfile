@@ -55,6 +55,7 @@ WORKDIR /app
 COPY system-server.sh /app/system-server.sh
 COPY entrypoint.sh /entrypoint.sh
 COPY repo-sync.sh /app/repo-sync.sh
+COPY front-proxy.py /app/front-proxy.py
 
 RUN chmod +x /entrypoint.sh /app/system-server.sh /app/repo-sync.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \

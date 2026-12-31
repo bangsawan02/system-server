@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Front proxy untuk publikasi Manus (satu port publish).
+
+Port publish platform hanya bisa satu (PORT, default 8000). Di Docker lokal
+system-server memang di 8000 dan gateway OpenCode di 5055 terpisah. Di sini
+proxy kecil ini duduk di PORT:
+  - /oc, /oc/*            -> gateway 127.0.0.1:5055 (strip TIDAK dilakukan;
+                             gateway yang men-strip prefix /oc)
+  - path absolut UI OpenCode (/_assets/, /icons/, /api/, /event, /global,
+    /pty, /site.webmanifest, /favicon.ico) dengan Referer /oc
+                          -> gateway 127.0.0.1:5055
+  - semua rute lain      -> system-server internal 127.0.0.1:8001
+Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
+user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
+browser tanpa token query. Rute system-server tetap dicek token oleh
+system-server.sh sendiri.
+Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
+     GATEWAY_PORT (default 5055)
+"""
+
+import http.client
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+HOST = os.environ.get("FRONT_HOST", "0.0.0.0")
+PORT = int(os.environ.get("FRONT_PORT") or os.environ.get("PORT") or "8000")
+SYSTEM_PORT = int(os.environ.get("SYSTEM_PORT", "8001"))
+GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
+
+UPSTREAM_PREFIXES = (
+    "/_assets/", "/icons/", "/api/", "/api", "/event", "/global", "/pty",
+    "/site.webmanifest", "/favicon.ico",
+)
+
+REQ_DROP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade", "host",
+    "content-length",
+}
+RESP_DROP = {"connection", "keep-alive", "transfer-encoding"}
+
+
+class BadRequest(Exception):
+    pass
+
+
+class PayloadTooLarge(Exception):
+    pass
+
+
+def _gateway_path(raw_path, headers):
+    parsed = urlsplit(raw_path)
+    path = parsed.path or "/"
+    if path == "/oc" or path.startswith("/oc/"):
+        return True
+    matched = False
+    for prefix in UPSTREAM_PREFIXES:
+        if prefix.endswith("/"):
+            matched = path.startswith(prefix)
+        else:
+            matched = path == prefix or path.startswith(prefix + "/")
+        if matched:
+            break
+    if not matched:
+        referer = urlsplit(headers.get("Referer", ""))
+        matched = referer.path == "/oc" or referer.path.startswith("/oc/")
+    return matched
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "front-proxy/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[front-proxy] %s - %s\n" % (self.address_string(), fmt % args))
+        sys.stderr.flush()
+
+    def _send_json(self, status, obj):
+        import json
+
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _read_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.rfile.read(n - len(data))
+            if not chunk:
+                raise BadRequest("body terpotong sebelum selesai")
+            data += chunk
+        return data
+
+    def _read_body(self):
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            data = b""
+            blanks = 0
+            while True:
+                raw = self.rfile.readline(65536)
+                if not raw:
+                    raise BadRequest("chunked body terpotong")
+                line = raw.strip()
+                if not line:
+                    blanks += 1
+                    if blanks > 10:
+                        raise BadRequest("chunked body tidak valid")
+                    continue
+                blanks = 0
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    raise BadRequest("ukuran chunk tidak valid")
+                if size < 0:
+                    raise BadRequest("ukuran chunk tidak valid")
+                data += self._read_exact(size)
+                self._read_exact(2)
+            return data
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return b""
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise BadRequest("Content-Length tidak valid")
+        if length < 0:
+            raise BadRequest("Content-Length tidak valid")
+        return self._read_exact(length) if length > 0 else b""
+
+    def _is_upgrade(self):
+        conn = (self.headers.get("Connection") or "").lower()
+        return "upgrade" in conn and bool(self.headers.get("Upgrade"))
+
+    def _proxy(self, upstream_port):
+        if self._is_upgrade():
+            self.close_connection = True
+            try:
+                self._tunnel(upstream_port)
+            except OSError:
+                pass
+            return
+
+        try:
+            body = self._read_body()
+        except PayloadTooLarge:
+            self.close_connection = True
+            self._send_json(413, {"error": "body terlalu besar"})
+            return
+        except BadRequest as exc:
+            self.close_connection = True
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        headers = [(k, v) for k, v in self.headers.items() if k.lower() not in REQ_DROP]
+        if body or self.command in ("POST", "PUT", "PATCH"):
+            headers.append(("Content-Length", str(len(body))))
+
+        conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
+        try:
+            conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", self.headers.get("Host", "127.0.0.1"))
+            for key, value in headers:
+                conn.putheader(key, value)
+            conn.endheaders(body if body else None)
+            resp = conn.getresponse()
+            if conn.sock is not None:
+                conn.sock.settimeout(None)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            self._send_json(502, {"error": f"upstream port {upstream_port} tidak terjangkau: {exc}"})
+            conn.close()
+            return
+
+        try:
+            self.send_response_only(resp.status, resp.reason)
+            has_length = False
+            for key, value in resp.getheaders():
+                lowered = key.lower()
+                if lowered in RESP_DROP:
+                    continue
+                if lowered == "content-length":
+                    has_length = True
+                self.send_header(key, value)
+            if not has_length:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            if has_length:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            else:
+                while True:
+                    chunk = resp.read1(8192)
+                    if not chunk:
+                        break
+                    self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True
+        finally:
+            conn.close()
+
+    def _tunnel(self, upstream_port):
+        import socket
+        import threading
+
+        upstream = socket.create_connection(("127.0.0.1", upstream_port), timeout=30)
+        try:
+            upstream.settimeout(None)
+            lines = [f"{self.command} {self.path} HTTP/1.1",
+                     f"Host: {self.headers.get('Host', '127.0.0.1')}"]
+            for key, value in self.headers.items():
+                if key.lower() != "host":
+                    lines.append(f"{key}: {value}")
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1"))
+
+            def pump(src, dst):
+                try:
+                    while True:
+                        data = src.recv(65536)
+                        if not data:
+                            break
+                        dst.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                chunk = upstream.recv(4096)
+                if not chunk or len(resp) > 65536:
+                    break
+                resp += chunk
+            if resp:
+                self.connection.sendall(resp)
+            if b" 101" not in resp.split(b"\r\n", 1)[0]:
+                pump(upstream, self.connection)
+                return
+
+            back = threading.Thread(target=pump, args=(self.connection, upstream), daemon=True)
+            back.start()
+            pump(upstream, self.connection)
+            back.join(timeout=2)
+        finally:
+            upstream.close()
+
+    def _handle(self):
+        if _gateway_path(self.path, self.headers):
+            self._proxy(GATEWAY_PORT)
+        else:
+            self._proxy(SYSTEM_PORT)
+
+    do_GET = _handle
+    do_POST = _handle
+    do_PUT = _handle
+    do_PATCH = _handle
+    do_DELETE = _handle
+    do_HEAD = _handle
+    do_OPTIONS = _handle
+
+
+def main():
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    print(
+        f"[front-proxy] listen http://{HOST}:{PORT}/ -> /oc ke gateway :{GATEWAY_PORT}, "
+        f"lainnya ke system-server :{SYSTEM_PORT}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
