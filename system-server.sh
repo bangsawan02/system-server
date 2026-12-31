@@ -51,18 +51,26 @@ ensure_runtime() {
     case "$1" in
         python|python3) log "Install Python..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip >/dev/null 2>&1 && runtime_installed python;;
         pip) log "Install pip..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3-pip >/dev/null 2>&1 || python3 -m ensurepip --upgrade >/dev/null 2>&1 && runtime_installed pip;;
-        node) local v="${NODE_VERSION:-22}" m="${v%%.*}" a; a="$(uname -m)"; [ "$a" = "x86_64" ] && a="x64" || a="arm64"; local d="$TOOLCHAIN_DIR/node/$v"; mkdir -p "$d"; [ -f "$d/bin/node" ] && { export PATH="$d/bin:$PATH"; return 0; }; log "Download Node v$v..."; curl -fsSL --retry 3 "https://nodejs.org/dist/latest-v$m/node-v$v-linux-$a.tar.xz" -o "$TOOLCHAIN_DIR/node.tar.xz" && tar -xJf "$TOOLCHAIN_DIR/node.tar.xz" -C "$d" --strip-components=1 2>/dev/null && rm -f "$TOOLCHAIN_DIR/node.tar.xz" && export PATH="$d/bin:$PATH" && runtime_installed node;;
-        go) local v="${GO_VERSION:-1.23}" a; a="$(uname -m)"; [ "$a" = "x86_64" ] && a="amd64" || a="arm64"; local d="$TOOLCHAIN_DIR/go/$v"; mkdir -p "$d"; [ -f "$d/go/bin/go" ] && { export PATH="$d/go/bin:$PATH"; return 0; }; log "Download Go v$v..."; curl -fsSL --retry 3 "https://go.dev/dl/go$v.linux-$a.tar.gz" -o "$TOOLCHAIN_DIR/go.tar.gz" && tar -xzf "$TOOLCHAIN_DIR/go.tar.gz" -C "$d" 2>/dev/null && rm -f "$TOOLCHAIN_DIR/go.tar.gz" && export PATH="$d/go/bin:$PATH" && runtime_installed go;;
+        node) local m="${NODE_VERSION:-22}"; m="${m%%.*}"; local a; a="$(uname -m)"; [ "$a" = "x86_64" ] && a="x64" || a="arm64"
+            local vs; vs="$(curl -fsSL --retry 3 "https://nodejs.org/dist/latest-v${m}/SHASUMS256.txt" 2>/dev/null | grep "linux-${a}.tar.xz" | head -1 | sed -E 's/.*node-(v[0-9]+\.[0-9]+\.[0-9]+)-linux.*/\1/')"
+            [ -z "$vs" ] && { log "gagal menentukan versi Node latest-v$m"; return 1; }
+            local d="$TOOLCHAIN_DIR/node/$vs"; mkdir -p "$d"; [ -f "$d/bin/node" ] && { export PATH="$d/bin:$PATH"; return 0; }
+            log "Download Node $vs..."; curl -fsSL --retry 3 "https://nodejs.org/dist/${vs}/node-${vs}-linux-${a}.tar.xz" -o "$TOOLCHAIN_DIR/node.tar.xz" && tar -xJf "$TOOLCHAIN_DIR/node.tar.xz" -C "$d" --strip-components=1 2>/dev/null && rm -f "$TOOLCHAIN_DIR/node.tar.xz" && export PATH="$d/bin:$PATH" && runtime_installed node;;
+        go) local a; a="$(uname -m)"; [ "$a" = "x86_64" ] && a="amd64" || a="arm64"
+            local w="${GO_VERSION:-1.23}" gv
+            case "$w" in *.*.*) gv="go$w";; *) gv="$(curl -fsSL --retry 3 "https://go.dev/VERSION?m=text" 2>/dev/null | head -1)"; [ -z "$gv" ] && gv="go$w";; esac
+            local d="$TOOLCHAIN_DIR/go/$gv"; mkdir -p "$d"; [ -f "$d/go/bin/go" ] && { export PATH="$d/go/bin:$PATH"; return 0; }
+            log "Download Go $gv..."; curl -fsSL --retry 3 "https://go.dev/dl/${gv}.linux-${a}.tar.gz" -o "$TOOLCHAIN_DIR/go.tar.gz" && tar -xzf "$TOOLCHAIN_DIR/go.tar.gz" -C "$d" 2>/dev/null && rm -f "$TOOLCHAIN_DIR/go.tar.gz" && export PATH="$d/go/bin:$PATH" && runtime_installed go;;
         rust|cargo) local d="$TOOLCHAIN_DIR/rust"; mkdir -p "$d"; [ -f "$d/bin/cargo" ] && { export PATH="$d/bin:$PATH"; return 0; }; log "Download Rust..."; curl -fsSL --retry 3 https://sh.rustup.rs -o "$TOOLCHAIN_DIR/rustup-init" && chmod +x "$TOOLCHAIN_DIR/rustup-init" && CARGO_HOME="$d/cargo" RUSTUP_HOME="$d/rustup" PATH="$d/bin:$PATH" "$TOOLCHAIN_DIR/rustup-init" -y --default-toolchain stable --profile minimal >/dev/null 2>&1 && rm -f "$TOOLCHAIN_DIR/rustup-init" && export PATH="$d/bin:$PATH" && runtime_installed cargo;;
     esac
 }
 
 # --- Read HTTP request ------------------------------------------------------
-METHOD=""; PATH=""; QUERY=""; HEADERS=""; BODY=""
+METHOD=""; REQ_PATH=""; QUERY=""; HEADERS=""; BODY=""
 read_request() {
     local h="" line
     while IFS= read -r line; do line="${line%$'\r'}"; [ -z "$line" ] && break; h+="$line"$'\n'; done
-    local cl; cl="$(printf '%s' "$h" | grep -i '^Content-Length:' | head -1 | sed 's/[^0-9].*//' | tr -d ' ')"
+    local cl; cl="$(printf '%s' "$h" | grep -i '^Content-Length:' | head -1 | sed 's/^[^0-9]*//' | tr -d ' ')"
     if [ -n "$cl" ] && [ "$cl" -gt 0 ]; then
         local max=$((MAX_BODY_MB * 1024 * 1024))
         [ "$cl" -gt "$max" ] && { send_error 413 "body melebihi batas ${MAX_BODY_MB} MB"; exit 0; }
@@ -70,10 +78,10 @@ read_request() {
     fi
     local fl; fl="$(printf '%s' "$h" | head -1)"
     METHOD="$(printf '%s' "$fl" | awk '{print $1}')"
-    PATH="$(printf '%s' "$fl" | awk '{print $2}')"
+    REQ_PATH="$(printf '%s' "$fl" | awk '{print $2}')"
     HEADERS="$h"
-    case "$PATH" in *\?*) QUERY="${PATH#*\?}"; PATH="${PATH%\?*}";; *) QUERY="";; esac
-    [ "${#PATH}" -gt 1 ] && PATH="${PATH%/}"
+    case "$REQ_PATH" in *\?*) QUERY="${REQ_PATH#*\?}"; REQ_PATH="${REQ_PATH%\?*}";; *) QUERY="";; esac
+    [ "${#REQ_PATH}" -gt 1 ] && REQ_PATH="${REQ_PATH%/}"
 }
 get_query_val() { printf '%s' "$QUERY" | sed 's/&/\n/g' | grep "^$1=" | head -1 | sed "s/^$1=//" | sed 's/%20/ /g; s/%2F/\//g'; }
 get_header_val() { printf '%s' "$HEADERS" | grep -i "^$1:" | head -1 | sed 's/^[^:]*: *//' | tr -d '\r'; }
@@ -93,7 +101,7 @@ run_cmd() {
     local out code=0
     if [ -d "$cwd" ]; then out="$(cd "$cwd" 2>/dev/null && timeout "$timeout" bash -c "$cmd" 2>&1; code=$?)"; else out="$(timeout "$timeout" bash -c "$cmd" 2>&1; code=$?)"; fi
     out="${out//\\/\\\\}"; out="${out//\"/\\\"}"; out="${out//$'\n'/\\n}"
-    printf '{"command":%s,"cwd":"%s","exit_code":%d,"timeout_sec":%d,"stdout":%s}' "$(printf '%s' "$cmd" | json_escape)" "$(printf '%s' "$cwd" | json_escape)" "$code" "$timeout" "$(printf '%s' "$out" | json_escape)"
+    printf '{"command":"%s","cwd":"%s","exit_code":%d,"timeout_sec":%d,"stdout":"%s"}' "$(printf '%s' "$cmd" | json_escape)" "$(printf '%s' "$cwd" | json_escape)" "$code" "$timeout" "$(printf '%s' "$out" | json_escape)"
 }
 
 # --- File helpers -----------------------------------------------------------
@@ -135,12 +143,14 @@ find_entry() { local d="$1" l="$2"; case "$l" in python) for f in main.py app.py
 handle() {
     load_token
     local at; at="$(get_auth_token)"
-    check_auth "$at" || { send_error 401 "token tidak valid / tidak diberikan"; exit 0; }
+    if [ "$REQ_PATH" != "/healthz" ] && [ "$REQ_PATH" != "/health" ]; then
+        check_auth "$at" || { send_error 401 "token tidak valid / tidak diberikan"; exit 0; }
+    fi
 
     case "$METHOD" in
         OPTIONS) send_response 204 "text/plain" "";;
         GET)
-            case "$PATH" in
+            case "$REQ_PATH" in
                 /healthz|/health) send_json 200 '{"status":"ok","name":"system-server","version":"shell-1.0.0"}';;
                 /) send_json 200 '{"name":"system-server","version":"shell-1.0.0","auth_required":true,"endpoints":["GET /healthz","POST /exec","POST /run","GET /files/list","GET /files/read","POST /files/write","GET /repo/status","POST /repo/sync","GET /repo/projects","POST /repo/run"]}';;
                 /info)
@@ -177,10 +187,10 @@ handle() {
                     local pr li lp c; pr="$(get_query_val 'project')"; li="$(get_query_val 'lines')"; [ -z "$li" ] && li=200; lp="$SYSTEM_REPO_DIR/.system-server/logs/$(printf '%s' "$pr" | tr '/' '-').log"
                     [ -f "$lp" ] || { send_error 404 "log tidak ditemukan"; exit 0; }
                     c="$(tail -n "$li" "$lp")"; c="${c//\\/\\\\}"; c="${c//\"/\\\"}"; c="${c//$'\n'/\\n}"; send_json 200 "{\"project\":\"$(printf '%s' "$pr" | json_escape)\",\"content\":\"$c\"}";;
-                *) send_error 404 "route tidak ditemukan: $METHOD $PATH";;
+                *) send_error 404 "route tidak ditemukan: $METHOD $REQ_PATH";;
             esac;;
         POST)
-            case "$PATH" in
+            case "$REQ_PATH" in
                 /exec)
                     local c w ti; c="$(printf '%s' "$BODY" | sed 's/.*"command": *"\([^"]*\)".*/\1/')"; [ -z "$c" ] && c="$(printf '%s' "$BODY" | sed 's/.*"cmd": *"\([^"]*\)".*/\1/')"; w="$(printf '%s' "$BODY" | sed 's/.*"cwd": *"\([^"]*\)".*/\1/')"; [ -z "$w" ] && w="$WORKSPACE_DIR"; ti="$(printf '%s' "$BODY" | sed 's/.*"timeout": *\([0-9]*\).*/\1/')"; [ -z "$ti" ] && ti=120
                     local r; r="$(run_cmd "$c" "$w" "$ti")"; send_json 200 "$r";;
@@ -236,7 +246,7 @@ handle() {
                     local pid; pid="$(printf '%s' "$BODY" | sed 's/.*"pid": *\([0-9]*\).*/\1/')"; [ -z "$pid" ] && pid="$(printf '%s' "$BODY" | sed 's/.*"project": *"\([^"]*\)".*/\1/')"
                     [ -n "$pid" ] && { kill "$pid" 2>/dev/null || true; sleep 1; kill -9 "$pid" 2>/dev/null || true; }
                     send_json 200 "{\"stopped\":true}";;
-                *) send_error 404 "route tidak ditemukan: $METHOD $PATH";;
+                *) send_error 404 "route tidak ditemukan: $METHOD $REQ_PATH";;
             esac;;
         *) send_error 405 "metode tidak didukung: $METHOD";;
     esac
