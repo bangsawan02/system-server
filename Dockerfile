@@ -2,22 +2,19 @@
 # ============================================================================
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
-# Base image hanya berisi inti (Python3, git, curl, ssh, build-essential).
-# Node.js, Go, Rust, pip package, dan runtime lainnya di-instal OTOMATIS
-# pertama kali sebuah project membutuhkannya (lewat POST /repo/run atau
-# /run), lalu di-cache di /data/toolchains agar build berikutnya cepat.
+# Base image hanya berisi inti shell + alat jaringan/build. Python, Node.js,
+# Go, Rust, pip, dan runtime lainnya di-instal OTOMATIS pertama kali sebuah
+# project membutuhkannya (lewat POST /repo/run), lalu di-cache di
+# /data/toolchains agar build berikutnya cepat.
 #
 # Build args:
-#   INSTALL_PYTHON_PACKAGES=1  -> install requirements.txt saat build
+#   INSTALL_PYTHON_PACKAGES=0 -> diabaikan (server tidak lagi pakai Python)
 # ============================================================================
 FROM debian:bookworm-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG INSTALL_PYTHON_PACKAGES=1
 
 ENV PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_BREAK_SYSTEM_PACKAGES=1 \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PORT=8000 \
@@ -29,7 +26,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# --- Paket inti: Python, git, jaringan, ssh, compression, build tools minimal
+# --- Paket inti: shell, jaringan, ssh, compression, build tools minimal ---
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl wget git gnupg lsb-release tzdata sudo \
         openssh-server openssh-client \
@@ -40,21 +37,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         file tree jq \
         zip unzip tar gzip bzip2 xz-utils zstd \
         sqlite3 \
-        python3 python3-dev python3-pip python3-venv \
         build-essential make pkg-config \
         && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# --- Aplikasi: system server --------------------------------------------------
+# --- Aplikasi: system server (shell, bukan Python) ---------------------------
 WORKDIR /app
-COPY server/requirements.txt /app/server/requirements.txt
-RUN if [ "$INSTALL_PYTHON_PACKAGES" = "1" ]; then \
-        pip3 install --break-system-packages --root-user-action=ignore -r /app/server/requirements.txt; \
-    fi
-
-COPY server/system_server.py /app/server/system_server.py
+COPY system-server.sh /app/system-server.sh
 COPY entrypoint.sh /entrypoint.sh
 
-RUN chmod +x /entrypoint.sh /app/server/system_server.py \
+RUN chmod +x /entrypoint.sh /app/system-server.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \
     && chmod 700 /root/.ssh \
     && touch /workspace/.keep
@@ -66,4 +57,4 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/healthz" || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["python3", "-u", "/app/server/system_server.py"]
+CMD ["/app/system-server.sh"]
