@@ -32,6 +32,7 @@ services:
     ports:
       - "${HOST_PORT:-8000}:8000"     # HTTP API system server
       - "${SSH_PORT:-2222}:22"        # SSH (openssh bawaan)
+      - "127.0.0.1:5055:5055"         # Gateway project (bind aplikasi ke 0.0.0.0:5055)
 
     environment:
       SERVER_TOKEN: "${SERVER_TOKEN:-}"
@@ -46,16 +47,13 @@ services:
       ALLOWED_ROOTS: "${ALLOWED_ROOTS:-}"
       MAX_BODY_MB: "${MAX_BODY_MB:-64}"
       MAX_OUTPUT_CHARS: "${MAX_OUTPUT_CHARS:-200000}"
-      # Auto-install runtime on-demand (Python, Node, Go, Rust, pip)
+      # Auto-install runtime tambahan on-demand (versi Node, Go, Rust, dll.)
       RUNTIME_AUTO_INSTALL: "${RUNTIME_AUTO_INSTALL:-1}"
       TOOLCHAIN_DIR: "/data/toolchains"
       NODE_VERSION: "${NODE_VERSION:-22}"
       GO_VERSION: "${GO_VERSION:-1.23}"
-      # Repo yang di-sync server lalu semua folder project di dalamnya dijalankan
-      SYSTEM_REPO_URL: "${SYSTEM_REPO_URL:-https://github.com/bangsawan02/system-server.git}"
-      SYSTEM_REPO_BRANCH: "${SYSTEM_REPO_BRANCH:-main}"
-      SYSTEM_REPO_DIR: "/workspace/system-server-repo"
-      SYNC_REPO_ON_START: "${SYNC_REPO_ON_START:-1}"
+      # Opsional: token GitHub untuk mengakses repo privat; tidak disimpan ke remote git.
+      GH_TOKEN: "${GH_TOKEN:-}"
 
     volumes:
       - ./workspace-data:/workspace

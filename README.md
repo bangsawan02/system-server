@@ -1,10 +1,10 @@
 # System Server — Container Maksimal (Shell-Only)
 
 Project terpisah yang menjalankan **system server** ditulis dalam **shell murni**
-(tanpa Python sebagai inti). Dockerfile-nya **sling/ringan** — Python, Node.js,
-Go, Rust, pip, dan runtime lainnya **tidak terinstal bawaan**, melainkan
-di-unduh & di-instal **otomatis saat pertama kali dibutuhkan**, lalu di-cache
-di `/data/toolchains` (volume `/data`) sehingga build berikutnya cepat.
+(tanpa Python sebagai inti). Dockerfile memasang Python 3, pip, dan Node.js
+sebagai runtime bawaan agar project siap dijalankan. Go, Rust, serta versi
+Node.js khusus tetap di-unduh & di-instal otomatis saat dibutuhkan, lalu
+di-cache di `/data/toolchains` (volume `/data`).
 
 > ⚠️ **Keamanan dulu:** server ini bisa menjalankan shell/file apa pun di dalam
 # container (setara root). Dengan `privileged: true` itu setara root di host.
@@ -14,7 +14,7 @@ di `/data/toolchains` (volume `/data`) sehingga build berikutnya cepat.
 
 ```
 system-server/
-├── Dockerfile               # image slim: bash, git, curl, ssh, build-essential, dll. (tanpa Python/Node/Go bawaan)
+├── Dockerfile               # image: bash, git, curl, ssh, build-essential, Python, dan Node.js bawaan
 ├── docker-compose.yml       # jalan maksimal: privileged, cap ALL, runtime on-demand
 ├── docker-compose.host.yml  # override opsional: network_mode host
 ├── entrypoint.sh            # generate token, nyalakan sshd/dockerd (opsional), lalu system-server.sh via socat
@@ -49,6 +49,9 @@ docker compose exec system-server cat /data/server-token
 
 Server jalan di `http://localhost:8000/` — butuh header
 `Authorization: Bearer <SERVER_TOKEN>` untuk semua endpoint kecuali `/healthz`.
+Gateway project yang listen pada `0.0.0.0:5055` dapat diakses dari host melalui
+`http://localhost:5055`. Port gateway hanya di-bind ke loopback; gunakan reverse
+proxy untuk akses melalui domain.
 
 ## System server ini bisa ngapain aja?
 
@@ -64,14 +67,15 @@ Server jalan di `http://localhost:8000/` — butuh header
 | **Sync repo & jalankan semua folder project** | `POST /repo/sync`, `GET /repo/projects`, `POST /repo/run`, `GET /repo/logs`, `POST /repo/stop` |
 | Dashboard browser | `GET /` (Accept: text/html) |
 
-Di dalam container tersedia bawaan: `bash`, `curl`, `wget`, `git`, `ssh`, `socat`,
-`gcc`/`g++`/`make`, `sqlite3`, `ffmpeg`, `zip`/`unzip`, `tar`, `docker` CLI, dll.
+Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
+`jq`, `tar`, Python 3, pip, dan Node.js. Compiler, Go, Rust, serta toolchain
+lain tidak dipasang saat build image; pasang hanya bila project membutuhkannya.
 
 ## Auto-install runtime (on-demand)
 
-Server **tidak membawa Python/Node/Go/Rust bawaan**. Saat kamu panggil
-`POST /run` atau `POST /repo/run` dan project membutuhkan runtime yang belum
-ada, server otomatis mengunduh & memasangnya:
+Python 3, pip, dan Node.js sudah tersedia bawaan. Saat kamu panggil
+`POST /run` atau `POST /repo/run` dan project membutuhkan versi/runtime lain,
+server otomatis mengunduh & memasangnya bila konfigurasi mengizinkan:
 
 | Runtime | Sumber unduhan | Cache di |
 |---|---|---|
@@ -96,19 +100,27 @@ curl -s -X POST $BASE/run -H "Authorization: Bearer $TOKEN" \
 
 ## Repo sync & menjalankan semua project di repo
 
-System server bisa men-sync **repo ini sendiri** (`SYSTEM_REPO_URL`, default
-`https://github.com/bangsawan02/system-server.git`) ke `SYSTEM_REPO_DIR`
-(default `/workspace/system-server-repo`), lalu **menjalankan semua folder
-project** di dalamnya. Sync terjadi saat start (`SYNC_REPO_ON_START=1`).
+System server otomatis men-sync repo
+`https://github.com/bangsawan02/system-server.git` branch `main` ke
+`/workspace/system-server-repo` setiap container start, lalu bisa menjalankan
+project di dalamnya. URL, branch, path, dan perilaku sync dikunci di image.
+Untuk repo privat, isi `GH_TOKEN` di `.env`; token hanya digunakan untuk
+autentikasi GitHub dan tidak disimpan di URL remote.
 
-Folder apa pun di repo otomatis dikenali sebagai project bila punya penanda:
+Setelah sync berhasil, saat container start system-server otomatis menjalankan
+project yang didukung di subfolder repo (maksimal dua tingkat, misalnya
+`projects/gateway`). Root repo tidak dijalankan. Jika sync gagal, auto-start
+dilewati agar tidak menjalankan versi project yang sudah usang. Project yang
+ditambahkan ketika container sedang berjalan dapat dijalankan dengan
+`POST /repo/sync`, lalu `POST /repo/run`.
+
+Folder project dikenali dari penanda berikut:
 
 | Jenis folder | Penanda | Perintah jalan default |
 |---|---|---|
-| Python | `requirements.txt` / `pyproject.toml` / `*.py` | `python3 <entry>` (Python di-install otomatis) |
-| Node | `package.json` | `npm install` + `npm start` (Node di-install otomatis) |
+| Python | `requirements.txt` / `pyproject.toml` / `*.py` | install `requirements.txt` ke `.venv`, lalu jalankan entry Python |
+| Node | `package.json` | `npm install` + `npm start` |
 | Shell / SSH | `*.sh` | `bash <script>` |
-| Docker | `Dockerfile` / `docker-compose.yml` | `docker compose up -d` |
 | Go / Rust | `go.mod` / `Cargo.toml` | `go run .` / `cargo run` |
 
 ```bash
@@ -119,10 +131,9 @@ AUTH=(-H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json')
 curl -s -X POST $BASE/repo/sync   "${AUTH[@]}" -d '{}'
 curl -s -H "Authorization: Bearer $TOKEN" $BASE/repo/projects
 
-# jalankan project (background = dapat pid + log file)
+# jalankan project manual (project yang sama juga otomatis jalan saat startup)
 curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/gateway"}'
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/repo/logs?project=projects/gateway"
-curl -s -H "Authorization: Bearer $TOKEN" $BASE/repo/processes
 curl -s -X POST $BASE/repo/stop "${AUTH[@]}" -d '{"project":"projects/gateway"}'
 
 # paksa perintah sendiri
@@ -167,9 +178,7 @@ system-server/
 | `RUNTIME_AUTO_INSTALL` | `1` | Auto-install runtime on-demand |
 | `TOOLCHAIN_DIR` | `/data/toolchains` | Cache runtime yang diunduh |
 | `NODE_VERSION` / `GO_VERSION` | `22` / `1.23` | Versi default runtime |
-| `SYSTEM_REPO_URL` | `https://github.com/bangsawan02/system-server.git` | Repo yang di-sync |
-| `SYSTEM_REPO_BRANCH` | `main` | Branch clone |
-| `SYNC_REPO_ON_START` | `1` | Sync saat container start |
+| `GH_TOKEN` | (kosong) | Token GitHub opsional untuk repo privat; jangan publish token |
 
 ## Troubleshooting
 
@@ -177,4 +186,4 @@ system-server/
 - **Container tidak sehat:** `docker compose ps` + `docker compose logs -f system-server`.
 - **Port sudah dipakai:** ganti `HOST_PORT`/`SSH_PORT` di `.env`.
 - **Runtime tidak ter-install:** cek `RUNTIME_AUTO_INSTALL=1` dan log server. Server butuh akses internet untuk mengunduh Node.js/Go/Rust.
-- **`/repo/sync` gagal:** cek `SYSTEM_REPO_URL`/`SYSTEM_REPO_BRANCH`, dan `GET /repo/status`.
+- **Repo sync gagal:** cek koneksi GitHub dan log container; untuk repo privat pastikan `GH_TOKEN` valid.

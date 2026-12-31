@@ -2,17 +2,17 @@
 # ============================================================================
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
-# Base image hanya berisi inti shell + alat jaringan/build. Python, Node.js,
-# Go, Rust, pip, dan runtime lainnya di-instal OTOMATIS pertama kali sebuah
-# project membutuhkannya (lewat POST /repo/run), lalu di-cache di
-# /data/toolchains agar build berikutnya cepat.
+# Image hanya memasang utilitas yang dibutuhkan server, Python, dan Node.js.
+# Go, Rust, compiler, dan toolchain tambahan tidak dipasang saat build; runtime
+# yang didukung dipasang otomatis ketika project membutuhkannya.
 #
 # Build args:
-#   INSTALL_PYTHON_PACKAGES=0 -> diabaikan (server tidak lagi pakai Python)
+#   NODE_MAJOR: versi Node.js bawaan (default 22)
 # ============================================================================
 FROM debian:bookworm-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG NODE_MAJOR=22
 
 ENV PYTHONUNBUFFERED=1 \
     LANG=C.UTF-8 \
@@ -26,26 +26,32 @@ ENV PYTHONUNBUFFERED=1 \
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# --- Paket inti: shell, jaringan, ssh, compression, build tools minimal ---
+# --- Dependensi server dan runtime bawaan -----------------------------------
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl wget git gnupg lsb-release tzdata sudo \
+        ca-certificates curl git gnupg \
         openssh-server openssh-client \
-        bash bash-completion less vim nano \
-        procps psmisc util-linux \
-        iproute2 iputils-ping dnsutils net-tools netcat-openbsd socat \
-        coreutils findutils grep sed gawk diffutils patch \
-        file tree jq \
-        zip unzip tar gzip bzip2 xz-utils zstd \
-        sqlite3 \
-        build-essential make pkg-config \
+        bash socat jq tar xz-utils \
+        python3 python3-pip python3-venv \
         && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --- Runtime Node.js bawaan untuk project yang tidak perlu versi khusus -------
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 # --- Aplikasi: system server (shell, bukan Python) ---------------------------
 WORKDIR /app
 COPY system-server.sh /app/system-server.sh
 COPY entrypoint.sh /entrypoint.sh
+COPY repo-sync.sh /app/repo-sync.sh
 
-RUN chmod +x /entrypoint.sh /app/system-server.sh \
+RUN chmod +x /entrypoint.sh /app/system-server.sh /app/repo-sync.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \
     && chmod 700 /root/.ssh \
     && touch /workspace/.keep
