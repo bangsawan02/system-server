@@ -330,7 +330,7 @@ function findPyEntry(dir) {
 
 function resolveProjectCommand(name, dir, port, meta) {
   // Semua proyek dijalankan lewat npm start jika memiliki package.json
-  // (termasuk front-proxy, gateway, pingy, xray, dan proyek baru).
+  // (termasuk front-proxy, gateway, pingy/host-tunnel, xray, dan proyek baru).
   const pkgPath = path.join(dir, 'package.json');
   if (fs.existsSync(pkgPath)) {
     let pkg = null;
@@ -416,6 +416,19 @@ function buildProjectEnv(name, port, meta) {
     try { fs.mkdirSync(xrayDataDir, { recursive: true }); } catch {}
     try { fs.mkdirSync(path.join(TOOLCHAIN_DIR, 'xray'), { recursive: true }); } catch {}
     extras = `XRAY_DATA_DIR=${xrayDataDir} TOOLCHAIN_DIR=${TOOLCHAIN_DIR}`;
+  } else if (name === 'pingy') {
+    // Endpoint publik tunnel pingy sekarang host ini sendiri
+    // (TUNNEL_PUBLIC_HOST/TUNNEL_BIND_HOST), bukan a.pinggy.io. Sertakan
+    // nilai yang benar-benar berubah dalam spec string (extras) agar
+    // manager me-restart proyek ini saja bila diubah.
+    const tun = [
+      ['TUNNEL_PUBLIC_HOST', process.env.TUNNEL_PUBLIC_HOST || process.env.TUNNEL_HOST || process.env.PUBLIC_HOST || ''],
+      ['TUNNEL_BIND_HOST', process.env.TUNNEL_BIND_HOST || ''],
+      ['TUNNEL_SSH_PORT', process.env.TUNNEL_SSH_PORT || ''],
+      ['TUNNEL_SSH_USER', process.env.TUNNEL_SSH_USER || ''],
+    ].filter(([, v]) => v !== '');
+    for (const [k, v] of tun) env[k] = v;
+    extras = tun.map(([k, v]) => `${k}=${v}`).join(' ');
   } else if (name === 'front-proxy') {
     let xrayPort = process.env.XRAY_PORT || '';
     if (!/^\d+$/.test(xrayPort)) {

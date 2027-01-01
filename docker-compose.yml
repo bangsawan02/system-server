@@ -79,10 +79,14 @@ services:
       EXTRA_PORTS: ""
       # Project node-project: process manager native Node.js/npm (tanpa Podman/image).
       ENABLE_PROJECTS: "${ENABLE_PROJECTS:-1}"
-      # Node SSH Pinggy (projects/node-project/pingy).
+      # Host Tunnel/pingy (projects/node-project/pingy): endpoint publik = host ini.
       ENABLE_PINGY: "${ENABLE_PINGY:-1}"
       PINGY_PORT: "${PINGY_PORT:-5056}"
       PINGY_TOKEN: "${PINGY_TOKEN:-}"
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:-}"
+      TUNNEL_PUBLIC_HOST: "${TUNNEL_PUBLIC_HOST:-}"
+      TUNNEL_BIND_HOST: "${TUNNEL_BIND_HOST:-0.0.0.0}"
+      TUNNEL_SSH_PORT: "${TUNNEL_SSH_PORT:-22}"
       ROUTES_FILE: "/data/container-runtime/routes/routes.json"
       # Port publish front-proxy (kosong = ikuti env PORT platform, lalu 8000)
       FRONT_PROXY_PORT: "${FRONT_PROXY_PORT:-}"

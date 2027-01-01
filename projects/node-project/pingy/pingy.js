@@ -2,10 +2,28 @@
 'use strict';
 
 /* ============================================================================
- * Node SSH Pinggy — Tunnel Manager & CLI (zero dependencies, Node >= 18)
+ * Host Tunnel — pengganti Pinggy di host ini (zero dependencies, Node >= 18)
  *
- * Expose layanan lokal (mis. Termux SSH :8022, OpenSSH :22, HTTP :8080) lewat
- * reverse SSH tunnel Pinggy (a.pinggy.io / free.pinggy.io).
+ * Dulu project ini memakai layanan eksternal Pinggy: setiap tunnel adalah
+ * proses `ssh -R 0:<lokal> tcp@a.pinggy.io` dan alamat publiknya diberikan
+ * Pinggy. Sekarang TIDAK ada lagi Pinggy eksternal — endpoint publiknya
+ * adalah HOST INI sendiri, dengan logika yang menyerupai Pinggy:
+ *
+ *   1) Mode --serve (Web UI + API, di host ini):
+ *      TunnelManager men-listen langsung di host ini pada port publik
+ *      teralokasi (bind TUNNEL_BIND_HOST, default 0.0.0.0) lalu meneruskan
+ *      byte TCP masuk ke host:port lokal target. Hasilnya sama seperti
+ *      Pinggy: buat tunnel -> dapat `tcp://<host>:<port>` / `http://...`
+ *      + connect hint, lalu start/stop/restart/logs/auto-start persisten.
+ *      Tidak ada proses ssh, tidak ada koneksi keluar ke a.pinggy.io.
+ *
+ *   2) Mode CLI (di Termux / mesin remote lain):
+ *      Reverse tunnel SSH-nya diarahkan ke sshd HOST INI (bukan Pinggy):
+ *        ssh -p 22 -R 0:127.0.0.1:8022 root@<host-ini>
+ *      Port teralokasi dibaca dari output `Allocated port ...` ssh.
+ *
+ * Server lama Pinggy yang tersimpan di tunnels.json (a.pinggy.io:443)
+ * dimigrasi otomatis ke host ini saat dimuat.
  *
  * Mode pakai:
  *   1) Web UI + API (untuk system-server / akses browser):
@@ -14,24 +32,59 @@
  *   2) CLI langsung (mis. di Termux / terminal):
  *      node pingy.js termux [port]
  *      node pingy.js expose <port> [--host 127.0.0.1] [--mode tcp|http|tls]
- *                                  [--server a.pinggy.io] [--ssh-port 443]
- *                                  [--token TOKEN] [--reconnect]
+ *                                  [--server <host-ini>] [--ssh-port 22]
+ *                                  [--remote-port N] [--ssh-user root]
+ *                                  [--reconnect]
+ *
+ * Env host ini:
+ *   TUNNEL_PUBLIC_HOST   Host publik yang ditampilkan pada URL tunnel
+ *                        (default: TUNNEL_HOST / PUBLIC_HOST, terakhir
+ *                        127.0.0.1 untuk lokal). Isi IP/domain host ini bila
+ *                        tunnel harus dijangkau dari luar.
+ *   TUNNEL_BIND_HOST     Interface listen port publik (default 0.0.0.0;
+ *                        set 127.0.0.1 bila hanya untuk akses lokal).
+ *   TUNNEL_SSH_PORT      Port sshd host ini untuk mode CLI (default 22,
+ *                        atau 2222 pada mapping Docker host).
+ *   TUNNEL_SSH_USER      User sshd host ini untuk mode CLI (default root).
  * ============================================================================ */
 
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const { URL } = require('url');
 
-const VERSION = '2.0.0';
+const VERSION = '3.0.0';
 const STARTED_AT = new Date().toISOString();
-const DEFAULT_SERVER = process.env.PINGY_SERVER || 'a.pinggy.io';
-const DEFAULT_SSH_PORT = toPort(process.env.PINGY_SSH_PORT) || 443;
+const BIND_HOST = process.env.TUNNEL_BIND_HOST || '0.0.0.0';
+const DEFAULT_SERVER = envPublicHost();
+const DEFAULT_SSH_PORT =
+  toPort(process.env.TUNNEL_SSH_PORT) || toPort(process.env.PINGY_SSH_PORT) || 22;
+const DEFAULT_SSH_USER = process.env.TUNNEL_SSH_USER || 'root';
 const DEFAULT_TERMUX_PORT = 8022;
 const MAX_LOGS_PER_TUNNEL = 200;
+
+function isPinggyServer(server) {
+  return /(^|\.)pinggy\.(io|link)$/i.test(String(server || '').trim());
+}
+
+function resolvePublicHost(server) {
+  const s = String(server || '').trim();
+  if (!s || isPinggyServer(s)) return DEFAULT_SERVER;
+  return s;
+}
+
+function envPublicHost() {
+  const raw =
+    process.env.TUNNEL_PUBLIC_HOST || process.env.TUNNEL_HOST ||
+    process.env.PUBLIC_HOST || process.env.PINGY_SERVER || '';
+  const s = String(raw).trim();
+  if (!s || isPinggyServer(s)) return '127.0.0.1';
+  return s;
+}
 
 const VALID_MODES = new Set(['tcp', 'http', 'tls']);
 const HOST_RE = /^[a-zA-Z0-9._:-]+$/;
@@ -50,6 +103,7 @@ function toPort(v) {
 }
 
 function resolveDataDir() {
+  if (process.env.TUNNEL_DATA_DIR) return process.env.TUNNEL_DATA_DIR;
   if (process.env.PINGY_DATA_DIR) return process.env.PINGY_DATA_DIR;
   try {
     fs.accessSync('/data', fs.constants.W_OK);
@@ -86,42 +140,73 @@ function validateTunnelInput(raw, existing = null) {
   const localPort = toPort(raw.localPort != null ? raw.localPort : (raw.port != null ? raw.port : (existing ? existing.localPort : null)));
   if (!localPort) throw new Error('port lokal harus 1-65535');
 
-  const server = String(raw.server || (existing ? existing.server : DEFAULT_SERVER)).trim();
+  // Server: host publik tunnel = host ini. Nilai lama Pinggy
+  // (a.pinggy.io / free.pinggy.io) dimigrasi ke host ini.
+  const rawServer = String(raw.server || (existing ? existing.server : DEFAULT_SERVER)).trim();
+  const server = resolvePublicHost(rawServer);
   if (!server || server.startsWith('-') || !SERVER_RE.test(server)) {
-    throw new Error('server Pinggy tidak valid');
+    throw new Error('host publik tunnel tidak valid');
   }
 
-  const sshPort = toPort(raw.sshPort != null ? raw.sshPort : (existing ? existing.sshPort : DEFAULT_SSH_PORT));
-  if (!sshPort) throw new Error('port SSH Pinggy harus 1-65535');
+  // Port SSH: hanya dipakai mode CLI (ssh -R ke sshd host ini). Migrasi
+  // dari konfigurasi Pinggy lama: sshPort 443 + server Pinggy -> host ini.
+  let sshPort = toPort(raw.sshPort != null ? raw.sshPort : (existing ? existing.sshPort : DEFAULT_SSH_PORT));
+  if (sshPort === 443 && isPinggyServer(rawServer)) sshPort = DEFAULT_SSH_PORT;
+  if (!sshPort) throw new Error('port SSH host ini harus 1-65535');
 
+  // Port publik teralokasi di host ini. 0/kosong = pilih bebas saat start
+  // (seperti `ssh -R 0:` di Pinggy), lalu alokasi terakhir dipakai ulang.
+  const rawRemotePort = raw.remotePort != null ? raw.remotePort
+    : (raw.publicPort != null ? raw.publicPort : (existing ? existing.remotePort : 0));
+  let remotePort = 0;
+  if (rawRemotePort != null && String(rawRemotePort).trim() !== '') {
+    if (Number(rawRemotePort) === 0) remotePort = 0;
+    else {
+      remotePort = toPort(rawRemotePort);
+      if (!remotePort) throw new Error('port publik tunnel harus 0 (acak) atau 1-65535');
+    }
+  }
+
+  const sshUserRaw = String(
+    raw.sshUser != null && String(raw.sshUser).trim() !== '' ? raw.sshUser
+      : (existing && existing.sshUser ? existing.sshUser : DEFAULT_SSH_USER)
+  ).trim();
+  if (!/^[a-zA-Z0-9._-]+$/.test(sshUserRaw)) throw new Error('user SSH host ini tidak valid');
+
+  // authToken: dipertahankan untuk kompatibilitas API/data lama, tapi sudah
+  // tidak dipakai (mode --serve listen langsung; mode CLI memakai kredensial
+  // ssh mesin itu sendiri). Token Pinggy lama cukup dikosongkan.
   let authToken = existing ? (existing.authToken || '') : '';
   if (Object.prototype.hasOwnProperty.call(raw, 'authToken')) {
     const t = String(raw.authToken || '').trim();
-    if (t && !AUTH_TOKEN_RE.test(t)) {
-      throw new Error('token Pinggy hanya boleh berisi huruf, angka, titik, _, atau -');
-    }
-    authToken = t;
+    if (t) authToken = t;
+  }
+  if (isPinggyServer(rawServer)) {
+    // Data/input hasil migrasi dari Pinggy: token akun Pinggy tidak relevan lagi.
+    authToken = '';
   }
 
   const reconnect = raw.reconnect != null ? Boolean(raw.reconnect) : (existing ? Boolean(existing.reconnect) : true);
   const autoStart = raw.autoStart != null ? Boolean(raw.autoStart) : (existing ? Boolean(existing.autoStart) : false);
   const name = (nameRaw || `${mode}-${localPort}`).slice(0, 60);
 
-  return { name, mode, host, localPort, server, sshPort, authToken, reconnect, autoStart };
+  return { name, mode, host, localPort, server, sshPort, sshUser: sshUserRaw, remotePort, authToken, reconnect, autoStart };
 }
 
-function buildSshUser(mode, authToken) {
-  const parts = [];
-  if (authToken) parts.push(authToken);
-  if (mode === 'tcp' || mode === 'tls') parts.push(mode);
-  return parts.join('+');
+// Mode CLI: user sshd di host ini (bukan user khusus Pinggy seperti
+// `tcp@a.pinggy.io` / `<token>+tcp@...`).
+function buildSshUser(cfg) {
+  return cfg.sshUser || DEFAULT_SSH_USER;
+}
+
+function forwardTarget(cfg) {
+  return cfg.host.includes(':') ? `[${cfg.host}]:${cfg.localPort}` : `${cfg.host}:${cfg.localPort}`;
 }
 
 function buildSshArgs(cfg) {
-  const user = buildSshUser(cfg.mode, cfg.authToken);
-  const dest = user ? `${user}@${cfg.server}` : cfg.server;
-  const forwardTarget = cfg.host.includes(':') ? `[${cfg.host}]:${cfg.localPort}` : `${cfg.host}:${cfg.localPort}`;
-  return [
+  const dest = `${buildSshUser(cfg)}@${cfg.server}`;
+  const remotePort = cfg.remotePort || 0;
+  const args = [
     '-p', String(cfg.sshPort),
     '-T',
     '-o', 'StrictHostKeyChecking=no',
@@ -130,16 +215,28 @@ function buildSshArgs(cfg) {
     '-o', 'ServerAliveInterval=30',
     '-o', 'ServerAliveCountMax=3',
     '-o', 'ConnectTimeout=15',
-    '-R', `0:${forwardTarget}`,
-    dest,
   ];
+  // ssh hanya mencetak "Allocated port ..." untuk `-R 0:` bila verbose.
+  if (!remotePort) args.push('-v');
+  args.push('-R', `${remotePort}:${forwardTarget(cfg)}`, dest);
+  return args;
 }
 
 function formatDisplayCommand(cfg) {
-  const user = buildSshUser(cfg.mode, cfg.authToken ? '<TOKEN>' : '');
-  const dest = user ? `${user}@${cfg.server}` : cfg.server;
-  const target = cfg.host.includes(':') ? `[${cfg.host}]:${cfg.localPort}` : `${cfg.host}:${cfg.localPort}`;
-  return `ssh -p ${cfg.sshPort} -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:${target} ${dest}`;
+  const dest = `${buildSshUser(cfg)}@${cfg.server}`;
+  return `ssh -p ${cfg.sshPort} -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R ${cfg.remotePort || 0}:${forwardTarget(cfg)} ${dest}`;
+}
+
+// Port teralokasi dari output ssh ke sshd host ini, mis.
+// "Allocated port 54321 for remote forward to 127.0.0.1:8022".
+function parseAllocatedPort(text) {
+  const clean = stripAnsi(text);
+  const m = /\bAllocated port (\d{2,5})\b/i.exec(clean);
+  if (m) {
+    const p = toPort(m[1]);
+    if (p) return p;
+  }
+  return null;
 }
 
 function parseTunnelUrls(text, mode) {
@@ -152,19 +249,22 @@ function parseTunnelUrls(text, mode) {
     found.add(`${m[1].toLowerCase()}://${m[2]}:${m[3]}`);
   }
 
-  const httpRe = /\b(https?):\/\/([a-zA-Z0-9.-]+\.(?:pinggy\.(?:link|io)|free\.pinggy\.link)(?::\d{2,5})?)/gi;
+  // URL http hanya diakui bila membawa port eksplisit: banner/MOTD sshd
+  // host ini memuat URL https://help.ubuntu.com dsb. tanpa port yang
+  // bukan alamat tunnel.
+  const httpRe = /\b(https?):\/\/([a-zA-Z0-9.-]+:\d{2,5})\b/gi;
   while ((m = httpRe.exec(clean)) !== null) {
     found.add(`${m[1].toLowerCase()}://${m[2]}`);
   }
 
-  if (found.size === 0 && (mode === 'tcp' || mode === 'tls')) {
-    const bareRe = /\b([a-zA-Z0-9-]+\.[a-zA-Z0-9.-]*pinggy\.(?:link|io)):(\d{2,5})\b/gi;
-    while ((m = bareRe.exec(clean)) !== null) {
-      found.add(`${mode}://${m[1]}:${m[2]}`);
-    }
-  }
-
   return [...found];
+}
+
+function buildTunnelUrls(cfg, allocatedPort) {
+  const port = allocatedPort || cfg.remotePort || 0;
+  if (!port) return [];
+  if (cfg.mode === 'http') return [`http://${cfg.server}:${port}`];
+  return [`${cfg.mode}://${cfg.server}:${port}`];
 }
 
 function buildConnectHint(urls, mode) {
@@ -235,7 +335,9 @@ class TunnelManager {
       cfg,
       status: 'stopped', // stopped | connecting | running | reconnecting | error
       pid: null,
-      child: null,
+      listener: null,
+      sockets: new Set(),
+      allocatedPort: cfg.remotePort || null,
       urls: [],
       connectHint: '',
       startedAt: null,
@@ -256,6 +358,11 @@ class TunnelManager {
       localPort: entry.cfg.localPort,
       server: entry.cfg.server,
       sshPort: entry.cfg.sshPort,
+      sshUser: entry.cfg.sshUser || DEFAULT_SSH_USER,
+      remotePort: entry.cfg.remotePort || 0,
+      allocatedPort: entry.allocatedPort,
+      bindHost: BIND_HOST,
+      via: 'host',
       hasToken: Boolean(entry.cfg.authToken),
       reconnect: entry.cfg.reconnect,
       autoStart: entry.cfg.autoStart,
@@ -305,11 +412,12 @@ class TunnelManager {
   }
 
   startAutoTunnels() {
-    // Env auto-expose shortcut (mis. PINGY_AUTO_EXPOSE_PORT=8022)
-    const envPort = toPort(process.env.PINGY_AUTO_EXPOSE_PORT);
+    // Env auto-expose shortcut (mis. TUNNEL_AUTO_EXPOSE_PORT=8022;
+    // nama lama PINGY_AUTO_EXPOSE_* masih diterima).
+    const envPort = toPort(process.env.TUNNEL_AUTO_EXPOSE_PORT) || toPort(process.env.PINGY_AUTO_EXPOSE_PORT);
     if (envPort) {
-      const envMode = String(process.env.PINGY_AUTO_EXPOSE_MODE || 'tcp').toLowerCase();
-      const envHost = process.env.PINGY_AUTO_EXPOSE_HOST || '127.0.0.1';
+      const envMode = String(process.env.TUNNEL_AUTO_EXPOSE_MODE || process.env.PINGY_AUTO_EXPOSE_MODE || 'tcp').toLowerCase();
+      const envHost = process.env.TUNNEL_AUTO_EXPOSE_HOST || process.env.PINGY_AUTO_EXPOSE_HOST || '127.0.0.1';
       const exists = [...this.tunnels.values()].some(
         (e) => e.cfg.localPort === envPort && e.cfg.mode === envMode && e.cfg.host === envHost
       );
@@ -322,7 +430,8 @@ class TunnelManager {
             localPort: envPort,
             server: DEFAULT_SERVER,
             sshPort: DEFAULT_SSH_PORT,
-            authToken: process.env.PINGY_AUTH_TOKEN || '',
+            sshUser: DEFAULT_SSH_USER,
+            remotePort: toPort(process.env.TUNNEL_AUTO_EXPOSE_REMOTE_PORT) || 0,
             reconnect: true,
             autoStart: true,
           }, true);
@@ -340,100 +449,121 @@ class TunnelManager {
   start(id) {
     const entry = this.tunnels.get(id);
     if (!entry) throw new Error('tunnel tidak ditemukan');
-    if (!SSH_BIN) {
-      entry.status = 'error';
-      entry.lastError = 'binary ssh tidak ditemukan (pasang openssh-client / pkg install openssh)';
-      pushLog(entry, `ERROR: ${entry.lastError}`);
-      return this.publicView(entry);
-    }
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer);
       entry.retryTimer = null;
     }
-    if (entry.child) return this.publicView(entry);
+    if (entry.listener) return this.publicView(entry);
 
     entry.wantRunning = true;
-    this._spawnChild(entry);
+    this._listen(entry);
     return this.publicView(entry);
   }
 
-  _spawnChild(entry) {
-    const args = buildSshArgs(entry.cfg);
+  // Pengganti spawn ssh ke Pinggy: listen langsung di host ini.
+  _listen(entry) {
+    const wantPort = entry.cfg.remotePort || entry.allocatedPort || 0;
     entry.status = 'connecting';
     entry.urls = [];
     entry.connectHint = '';
     entry.lastError = null;
     entry.startedAt = new Date().toISOString();
-    pushLog(entry, `Menghubungkan: ${formatDisplayCommand(entry.cfg)}`);
+    pushLog(
+      entry,
+      `Membuka tunnel di host ini: ${BIND_HOST}:${wantPort || '(acak)'} (${entry.cfg.mode.toUpperCase()}) ` +
+      `-> ${entry.cfg.host}:${entry.cfg.localPort}`
+    );
 
-    let child;
-    try {
-      child = spawn(SSH_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    } catch (err) {
-      entry.status = 'error';
-      entry.lastError = err.message;
-      pushLog(entry, `Gagal spawn ssh: ${err.message}`);
-      return;
-    }
+    const listener = net.createServer((socket) => this._handleConnection(entry, socket));
+    entry.listener = listener;
 
-    entry.child = child;
-    entry.pid = child.pid || null;
-
-    const handleChunk = (chunk) => {
-      const text = stripAnsi(chunk.toString('utf8'));
-      const lines = text.split('\n');
-      for (const line of lines) {
-        if (line.trim()) pushLog(entry, line);
-      }
-      const urls = parseTunnelUrls(text, entry.cfg.mode);
-      if (urls.length > 0) {
-        const merged = new Set([...entry.urls, ...urls]);
-        entry.urls = [...merged];
-        entry.connectHint = buildConnectHint(entry.urls, entry.cfg.mode);
-        entry.status = 'running';
-        entry.restarts = 0;
-      }
-    };
-
-    child.stdout.on('data', handleChunk);
-    child.stderr.on('data', handleChunk);
-
-    child.on('error', (err) => {
-      if (entry.child !== child) return;
-      entry.lastError = err.message;
-      entry.status = 'error';
-      pushLog(entry, `SSH error: ${err.message}`);
-    });
-
-    child.on('close', (code, signal) => {
-      if (entry.child !== child) return;
-      entry.child = null;
+    listener.once('error', (err) => {
+      if (entry.listener !== listener) return;
+      entry.listener = null;
       entry.pid = null;
-      const stoppedIntentionally = !entry.wantRunning || this.shuttingDown;
-      if (stoppedIntentionally) {
-        entry.status = 'stopped';
-        entry.urls = [];
-        entry.connectHint = '';
-        pushLog(entry, `Tunnel dihentikan (code=${code}, signal=${signal || '-'})`);
-        return;
-      }
       entry.urls = [];
       entry.connectHint = '';
-      entry.lastError = `SSH terputus (code=${code}, signal=${signal || '-'})`;
-      pushLog(entry, entry.lastError);
+      entry.allocatedPort = entry.cfg.remotePort || null;
+      entry.lastError = err.message;
+      pushLog(entry, `Gagal listen di host ini: ${err.message}`);
+      this._scheduleRetry(entry, `listen port ${wantPort || '(acak)'} gagal`);
+    });
 
-      if (entry.cfg.reconnect) {
-        entry.restarts += 1;
-        const waitSec = Math.min(60, Math.max(3, entry.restarts * 5));
-        entry.status = 'reconnecting';
-        pushLog(entry, `Reconnect #${entry.restarts} dalam ${waitSec} detik ...`);
-        entry.retryTimer = setTimeout(() => {
-          entry.retryTimer = null;
-          if (entry.wantRunning && !this.shuttingDown) this._spawnChild(entry);
-        }, waitSec * 1000);
-      } else {
-        entry.wantRunning = false;
-        entry.status = 'error';
+    listener.listen(wantPort, BIND_HOST, () => {
+      if (entry.listener !== listener) return;
+      const addr = listener.address();
+      entry.allocatedPort = addr && typeof addr === 'object' ? addr.port : wantPort;
+      entry.pid = process.pid;
+      entry.urls = buildTunnelUrls(entry.cfg, entry.allocatedPort);
+      entry.connectHint = buildConnectHint(entry.urls, entry.cfg.mode);
+      entry.status = 'running';
+      entry.restarts = 0;
+      pushLog(
+        entry,
+        `Tunnel aktif di host ini: ${entry.urls.join(' | ')} -> ${entry.cfg.host}:${entry.cfg.localPort}`
+      );
+      this.save();
+    });
+  }
+
+  _handleConnection(entry, socket) {
+    const upstream = net.connect(entry.cfg.localPort, entry.cfg.host);
+    entry.sockets.add(socket);
+    entry.sockets.add(upstream);
+    const cleanup = () => {
+      entry.sockets.delete(socket);
+      entry.sockets.delete(upstream);
+    };
+    upstream.once('error', (err) => {
+      pushLog(entry, `Koneksi ke target ${entry.cfg.host}:${entry.cfg.localPort} gagal: ${err.message}`);
+      cleanup();
+      try { socket.destroy(); } catch {}
+    });
+    socket.once('error', () => {
+      cleanup();
+      try { upstream.destroy(); } catch {}
+    });
+    upstream.once('close', () => { cleanup(); try { socket.end(); } catch {} });
+    socket.once('close', () => { cleanup(); try { upstream.end(); } catch {} });
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  }
+
+  _scheduleRetry(entry, reason) {
+    if (!entry.wantRunning || this.shuttingDown || !entry.cfg.reconnect) {
+      entry.wantRunning = false;
+      entry.status = 'error';
+      return;
+    }
+    entry.restarts += 1;
+    const waitSec = Math.min(60, Math.max(3, entry.restarts * 5));
+    entry.status = 'reconnecting';
+    pushLog(entry, `${reason}; reconnect #${entry.restarts} dalam ${waitSec} detik ...`);
+    entry.retryTimer = setTimeout(() => {
+      entry.retryTimer = null;
+      if (entry.wantRunning && !this.shuttingDown && !entry.listener) this._listen(entry);
+    }, waitSec * 1000);
+    if (entry.retryTimer.unref) entry.retryTimer.unref();
+  }
+
+  _closeListener(entry) {
+    return new Promise((resolve) => {
+      const listener = entry.listener;
+      for (const s of entry.sockets) {
+        try { s.destroy(); } catch {}
+      }
+      entry.sockets.clear();
+      if (!listener) {
+        entry.pid = null;
+        resolve();
+        return;
+      }
+      entry.listener = null;
+      entry.pid = null;
+      try {
+        listener.close(() => resolve());
+      } catch {
+        resolve();
       }
     });
   }
@@ -446,51 +576,35 @@ class TunnelManager {
       clearTimeout(entry.retryTimer);
       entry.retryTimer = null;
     }
-    if (entry.child) {
-      const child = entry.child;
-      try { child.kill('SIGTERM'); } catch {}
-      setTimeout(() => {
-        if (entry.child === child) {
-          try { child.kill('SIGKILL'); } catch {}
-        }
-      }, 2500).unref();
-    } else {
-      entry.status = 'stopped';
-      entry.urls = [];
-      entry.connectHint = '';
-    }
+    const hadListener = Boolean(entry.listener);
+    entry.status = 'stopped';
+    entry.urls = [];
+    entry.connectHint = '';
+    this._closeListener(entry).then(() => {
+      if (hadListener) pushLog(entry, 'Tunnel dihentikan');
+    });
     return this.publicView(entry);
   }
 
   restart(id) {
     const entry = this.tunnels.get(id);
     if (!entry) throw new Error('tunnel tidak ditemukan');
-    const oldChild = entry.child;
-    entry.wantRunning = true;
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer);
       entry.retryTimer = null;
     }
-    if (oldChild) {
-      entry.child = null;
-      entry.pid = null;
-      try { oldChild.kill('SIGTERM'); } catch {}
-      setTimeout(() => {
-        try { oldChild.kill('SIGKILL'); } catch {}
-      }, 1500).unref();
-    }
-    setTimeout(() => {
-      if (entry.wantRunning && !this.shuttingDown && !entry.child) {
-        this._spawnChild(entry);
-      }
-    }, 350);
+    entry.wantRunning = true;
+    this._closeListener(entry).then(() => {
+      if (entry.wantRunning && !this.shuttingDown && !entry.listener) this._listen(entry);
+    });
     return this.publicView(entry);
   }
 
   remove(id) {
     const entry = this.tunnels.get(id);
     if (!entry) throw new Error('tunnel tidak ditemukan');
-    this.stop(id);
+    entry.wantRunning = false;
+    this._closeListener(entry);
     this.tunnels.delete(id);
     this.save();
   }
@@ -503,9 +617,7 @@ class TunnelManager {
         clearTimeout(entry.retryTimer);
         entry.retryTimer = null;
       }
-      if (entry.child) {
-        try { entry.child.kill('SIGTERM'); } catch {}
-      }
+      this._closeListener(entry);
     }
   }
 }
@@ -597,61 +709,69 @@ a{color:#2563eb}
 
 function loginPage(msg = '') {
   return `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Node SSH Pinggy — Login</title><style>${BASE_STYLE}main{max-width:420px;margin-top:40px}</style></head>
-<body><main><div class="card"><h1>Node SSH Pinggy</h1>
-<p class="muted">Masukkan <code>PINGY_TOKEN</code> / token server untuk mengelola SSH tunnel Pinggy.</p>
+<title>Host Tunnel — Login</title><style>${BASE_STYLE}main{max-width:420px;margin-top:40px}</style></head>
+<body><main><div class="card"><h1>Host Tunnel</h1>
+<p class="muted">Masukkan <code>PINGY_TOKEN</code> / token server untuk mengelola tunnel di host ini.</p>
 ${msg ? `<p style="color:#b91c1c;font-weight:600">${escHtml(msg)}</p>` : ''}
 <form method="post" action="./login">
 <label>Password / PINGY_TOKEN</label><input type="password" name="password" required autofocus>
-<div style="margin-top:12px"><button type="submit">Masuk</button> <a class="muted" style="margin-left:10px" href="./help">Panduan Termux</a></div>
+<div style="margin-top:12px"><button type="submit">Masuk</button> <a class="muted" style="margin-left:10px" href="./help">Panduan</a></div>
 </form></div></main></body></html>`;
 }
 
 const HELP_PAGE = `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Node SSH Pinggy — Panduan Termux</title><style>${BASE_STYLE}</style></head>
-<body><header><h1>Node SSH Pinggy — Panduan Expose Termux</h1><p>Expose SSH Termux, web lokal, atau service TCP lewat reverse SSH Pinggy tanpa ngrok/binary tambahan.</p></header>
+<title>Host Tunnel — Panduan</title><style>${BASE_STYLE}</style></head>
+<body><header><h1>Host Tunnel — Panduan Expose via Host Ini</h1><p>Pengganti Pinggy: endpoint publiknya host ini sendiri, bukan <code>a.pinggy.io</code>. Logikanya menyerupai Pinggy (buat tunnel, dapat alamat publik, start/stop/restart/log), hanya servernya lokal.</p></header>
 <main>
-<div class="card"><h2>1. Expose Termux SSH (langsung pakai ssh)</h2>
-<p class="muted">Di Termux HP Android:</p>
+<div class="card"><h2>1. Expose layanan yang berjalan DI HOST INI (Web UI / API)</h2>
+<p class="muted">Manager men-listen langsung di host ini pada port publik teralokasi lalu meneruskan koneksi ke host:port lokal target — tanpa proses ssh ke Pinggy. Isi form di dashboard (nama, mode tcp/http/tls, host lokal, port lokal; port publik kosong/0 = acak), tunnel langsung aktif dan URL-nya tampil, mis. <code>tcp://&lt;host-ini&gt;:54321</code> atau <code>http://&lt;host-ini&gt;:54321</code>. Untuk SSH/Termux-style target, konek dari luar dengan connect hint yang ditampilkan.</p>
+<p class="muted">Catatan: port publik bind di interface host (<code>TUNNEL_BIND_HOST</code>, default 0.0.0.0) dan ditampilkan sebagai <code>TUNNEL_PUBLIC_HOST</code>. Pada deployment Docker bridge/Manus satu-port-publish, port teralokasi ini hanya terjangkau lokal sampai port publish/firewall host dibuka (lihat README project).</p>
+</div>
+<div class="card"><h2>2. Expose Termux SSH ke host ini (langsung pakai ssh dari Termux)</h2>
+<p class="muted">Di Termux HP Android, tunnel diarahkan ke sshd host ini (bukan Pinggy):</p>
 <pre>pkg update && pkg install -y openssh
 passwd            # set password SSH Termux
 sshd              # default listen di port 8022
 whoami            # catat username Termux (mis. u0_a123)
 
-# Jalankan tunnel Pinggy TCP untuk port 8022:
-ssh -p 443 -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:8022 tcp@a.pinggy.io</pre>
-<p class="muted" style="margin-top:8px">Pinggy akan menampilkan alamat seperti <code>tcp://rnxxx.a.free.pinggy.link:43210</code>. Dari laptop/PC cukup konek:</p>
-<pre>ssh -p 43210 u0_a123@rnxxx.a.free.pinggy.link</pre>
+# Tunnel TCP 8022 Termux -> port acak di host ini (port SSH host ini = 22,
+# pada mapping Docker host umumnya 2222; user default root):
+ssh -p 22 -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:8022 root@&lt;HOST-INI&gt;</pre>
+<p class="muted" style="margin-top:8px">sshd host ini membalas misalnya <code>Allocated port 54321 for remote forward to 127.0.0.1:8022</code>. Dari laptop/PC cukup konek ke host ini pada port tersebut:</p>
+<pre>ssh -p 54321 u0_a123@&lt;HOST-INI&gt;</pre>
+<p class="muted">(Syarat di host ini: sshd dengan <code>AllowTcpForwarding yes</code>; port teralokasi hanya terjangkau dari luar bila firewall/publish host membukanya dan <code>GatewayPorts</code> sshd mengizinkan bind non-localhost.)</p>
 </div>
-<div class="card"><h2>2. Pakai CLI Node.js (pingy.js) di Termux / Server</h2>
+<div class="card"><h2>3. Pakai CLI Node.js (pingy.js) di Termux / mesin remote</h2>
 <pre>pkg install -y nodejs openssh
-node pingy.js termux              # auto expose 127.0.0.1:8022 + auto-reconnect
+# TUNNEL_PUBLIC_HOST = IP/domain host ini (server default CLI)
+export TUNNEL_PUBLIC_HOST=&lt;HOST-INI&gt;
+export TUNNEL_SSH_PORT=22     # 2222 bila lewat mapping Docker host
+node pingy.js termux              # expose 127.0.0.1:8022 ke host ini + auto-reconnect
 node pingy.js expose 8080 --mode http --reconnect
-node pingy.js expose 22 --mode tcp --token TOKEN_PINGGY --reconnect
-node pingy.js --serve --listen 0.0.0.0:5056</pre>
+node pingy.js --serve --listen 0.0.0.0:5056   # Web UI/API di host ini</pre>
 </div>
-<div class="card"><h2>3. REST API Web Server</h2>
+<div class="card"><h2>4. REST API Web Server</h2>
 <table>
 <tr><th>Endpoint</th><th>Keterangan</th></tr>
-<tr><td><code>GET ./healthz</code></td><td>Status proses &amp; ketersediaan binary <code>ssh</code> (publik)</td></tr>
-<tr><td><code>GET ./api/tunnels</code></td><td>Daftar semua tunnel SSH Pinggy</td></tr>
-<tr><td><code>POST ./api/tunnels</code></td><td>Buat + jalankan tunnel baru (JSON: <code>name, mode, host, localPort, server, sshPort, authToken, reconnect, autoStart</code>)</td></tr>
+<tr><td><code>GET ./healthz</code></td><td>Status proses, host publik &amp; bind host ini (publik)</td></tr>
+<tr><td><code>GET ./api/tunnels</code></td><td>Daftar semua tunnel host ini</td></tr>
+<tr><td><code>POST ./api/tunnels</code></td><td>Buat + jalankan tunnel baru (JSON: <code>name, mode, host, localPort, server, remotePort, sshUser, reconnect, autoStart</code>; field lama <code>sshPort/authToken</code> diterima tapi tidak dipakai mode serve)</td></tr>
 <tr><td><code>POST ./api/tunnels/:id/start|stop|restart</code></td><td>Kontrol tunnel</td></tr>
 <tr><td><code>DELETE ./api/tunnels/:id</code></td><td>Hentikan &amp; hapus tunnel</td></tr>
-<tr><td><code>GET ./api/tunnels/:id/logs</code></td><td>Log tunnel (ANSI-cleaned)</td></tr>
+<tr><td><code>GET ./api/tunnels/:id/logs</code></td><td>Log tunnel</td></tr>
 </table>
 <p style="margin-top:10px"><a href="./">← Kembali ke Dashboard</a></p>
 </div>
 </main></body></html>`;
 
 const INDEX_PAGE = `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Node SSH Pinggy</title><style>${BASE_STYLE}</style></head>
+<title>Host Tunnel — Pengganti Pinggy</title><style>${BASE_STYLE}</style></head>
 <body>
 <header>
   <div class="row" style="justify-content:space-between;max-width:960px;margin:0 auto">
     <div>
-      <h1>Node SSH Pinggy</h1>
-      <p>Expose SSH Termux, TCP, HTTP, atau TLS via SSH reverse tunnel Pinggy. <span id="who"></span></p>
+      <h1>Host Tunnel</h1>
+      <p>Expose TCP, HTTP, atau TLS langsung dari host ini — pengganti Pinggy (tanpa <code>a.pinggy.io</code>), logika tunnel sama seperti Pinggy. <span id="who"></span></p>
     </div>
     <div class="row">
       <a class="btn sec sm" href="./help" style="background:#334155;color:#fff">Panduan</a>
@@ -674,9 +794,9 @@ const INDEX_PAGE = `<!doctype html><html lang="id"><head><meta charset="utf-8"><
         <div><label>Mode</label><select id="fMode"><option value="tcp">TCP (SSH / Termux / DB)</option><option value="http">HTTP / HTTPS (Web)</option><option value="tls">TLS Passthrough</option></select></div>
         <div><label>Host Lokal</label><input id="fHost" value="127.0.0.1" required></div>
         <div><label>Port Lokal</label><input id="fPort" type="number" min="1" max="65535" value="8022" required></div>
-        <div><label>Server Pinggy</label><input id="fServer" value="a.pinggy.io" required></div>
-        <div><label>Port SSH Pinggy</label><input id="fSshPort" type="number" min="1" max="65535" value="443" required></div>
-        <div><label>Token Pinggy (opsional)</label><input id="fToken" type="password" placeholder="Kosong = free tier"></div>
+        <div><label>Host Publik (host ini)</label><input id="fServer" required></div>
+        <div><label>Port Publik (0/kosong = acak)</label><input id="fRemotePort" type="number" min="0" max="65535" value="0"></div>
+        <div><label>User SSH host ini (CLI Termux saja)</label><input id="fSshUser" value="root"></div>
       </div>
       <div class="row" style="justify-content:space-between;margin-top:10px">
         <div class="row">
@@ -710,11 +830,13 @@ const INDEX_PAGE = `<!doctype html><html lang="id"><head><meta charset="utf-8"><
 
   <div class="card">
     <h2>Generator Perintah Expose Termux (One-Liner)</h2>
-    <p class="muted" style="margin:0 0 8px">Salin &amp; jalankan langsung di HP Android (Termux) untuk expose SSH/web HP kamu ke internet lewat Pinggy:</p>
+    <p class="muted" style="margin:0 0 8px">Salin &amp; jalankan langsung di HP Android (Termux) untuk tunnel SSH/web HP kamu ke host ini (bukan Pinggy):</p>
     <div class="grid">
       <div><label>Mode</label><select id="gMode" onchange="updateGen()"><option value="tcp">TCP (SSH Termux)</option><option value="http">HTTP (Web Termux)</option><option value="tls">TLS</option></select></div>
       <div><label>Port Termux</label><input id="gPort" type="number" value="8022" oninput="updateGen()"></div>
-      <div><label>Server</label><input id="gServer" value="a.pinggy.io" oninput="updateGen()"></div>
+      <div><label>Host Ini (IP/domain)</label><input id="gServer" oninput="updateGen()"></div>
+      <div><label>Port SSH Host Ini</label><input id="gSshPort" type="number" min="1" max="65535" value="22" oninput="updateGen()"></div>
+      <div><label>User SSH Host Ini</label><input id="gSshUser" value="root" oninput="updateGen()"></div>
       <div><label>User SSH Termux (untuk contoh konek)</label><input id="gUser" value="u0_a123" oninput="updateGen()"></div>
     </div>
     <label class="chk"><input id="gLoop" type="checkbox" checked onchange="updateGen()"> Loop auto-reconnect di Termux</label>
@@ -761,18 +883,19 @@ function preset(p) {
 function updateGen() {
   const mode = document.getElementById('gMode').value;
   const port = Number(document.getElementById('gPort').value) || 8022;
-  const server = (document.getElementById('gServer').value || 'a.pinggy.io').trim();
+  const server = (document.getElementById('gServer').value || '<HOST_INI>').trim();
+  const sshPort = Number(document.getElementById('gSshPort').value) || 22;
+  const sshUser = (document.getElementById('gSshUser').value || 'root').trim();
   const user = (document.getElementById('gUser').value || 'u0_a123').trim();
   const loop = document.getElementById('gLoop').checked;
-  const dest = (mode === 'tcp' || mode === 'tls') ? (mode + '@' + server) : server;
-  const sshCmd = 'ssh -p 443 -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:' + port + ' ' + dest;
+  const sshCmd = 'ssh -p ' + sshPort + ' -v -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 0:127.0.0.1:' + port + ' ' + sshUser + '@' + server;
   const lines = [];
   if (mode === 'tcp' && port === 8022) {
     lines.push('# 1) Setup SSH di Termux (sekali saja):');
     lines.push('pkg install -y openssh && passwd && sshd && whoami');
     lines.push('');
   }
-  lines.push('# 2) Jalankan tunnel Pinggy di Termux:');
+  lines.push('# 2) Jalankan tunnel ke host ini di Termux (cari "Allocated port ..." di output):');
   if (loop) {
     lines.push('while true; do ' + sshCmd + '; sleep 3; done');
   } else {
@@ -780,8 +903,8 @@ function updateGen() {
   }
   if (mode === 'tcp') {
     lines.push('');
-    lines.push('# 3) Konek dari komputer (ganti HOST dan PORT dari output Pinggy):');
-    lines.push('ssh -p <PORT_PINGGY> ' + user + '@<HOST_PINGGY>');
+    lines.push('# 3) Konek dari komputer ke host ini pada port teralokasi (Allocated port):');
+    lines.push('ssh -p <PORT_TERALOKASI> ' + user + '@' + server);
   }
   document.getElementById('genCmd').textContent = lines.join('\\n');
 }
@@ -799,12 +922,12 @@ async function loadTunnels() {
     const data = await api('api/tunnels');
     const items = data.tunnels || [];
     if (items.length === 0) {
-      el.innerHTML = '<p class="muted">Belum ada tunnel. Klik preset atau isi form di atas untuk membuat tunnel SSH Pinggy.</p>';
+      el.innerHTML = '<p class="muted">Belum ada tunnel. Klik preset atau isi form di atas untuk membuat tunnel di host ini.</p>';
       return;
     }
     el.innerHTML = items.map((t) => {
       const urlsHtml = (t.urls || []).map((u) =>
-        '<div class="tunnel-url"><b>Public:</b> <code>' + esc(u) + '</code> ' +
+        '<div class="tunnel-url"><b>Public (host ini):</b> <code>' + esc(u) + '</code> ' +
         '<button type="button" class="sec sm" onclick="copyText(' + JSON.stringify(u) + ', this)">Salin</button></div>'
       ).join('');
       const hintHtml = (t.connectHint && t.mode === 'tcp')
@@ -825,8 +948,8 @@ async function loadTunnels() {
             '<button type="button" class="danger sm" onclick="delTunnel(\\'' + esc(t.id) + '\\')">Hapus</button>' +
           '</div>' +
         '</div>' +
-        '<div class="muted" style="margin-top:4px">PID: ' + esc(t.pid || '-') + ' &middot; Server: ' + esc(t.server) + ':' + esc(t.sshPort) +
-          (t.hasToken ? ' &middot; Token aktif' : ' &middot; Free tier') +
+        '<div class="muted" style="margin-top:4px">PID: ' + esc(t.pid || '-') + ' &middot; Publik: ' + esc(t.server) + ':' + esc(t.allocatedPort || t.remotePort || '-') +
+          ' &middot; Bind: ' + esc(t.bindHost || '-') +
           (t.autoStart ? ' &middot; Auto-start' : '') + '</div>' +
         urlsHtml + hintHtml + errHtml +
       '</div>';
@@ -882,13 +1005,12 @@ document.getElementById('createForm').onsubmit = async (e) => {
         host: document.getElementById('fHost').value.trim(),
         localPort: Number(document.getElementById('fPort').value),
         server: document.getElementById('fServer').value.trim(),
-        sshPort: Number(document.getElementById('fSshPort').value),
-        authToken: document.getElementById('fToken').value.trim(),
+        remotePort: Number(document.getElementById('fRemotePort').value) || 0,
+        sshUser: document.getElementById('fSshUser').value.trim() || 'root',
         reconnect: document.getElementById('fReconnect').checked,
         autoStart: document.getElementById('fAutoStart').checked,
       }),
     });
-    document.getElementById('fToken').value = '';
     loadTunnels();
   } catch (err) {
     errEl.textContent = err.message;
@@ -898,12 +1020,19 @@ document.getElementById('createForm').onsubmit = async (e) => {
 function loadHealth() {
   fetch(BASE + 'healthz').then(r => r.json()).then(j => {
     document.getElementById('who').textContent = 'Host: ' + j.hostname + ' · v' + j.version;
+    const fServer = document.getElementById('fServer');
+    if (fServer && !fServer.value) fServer.value = j.publicHost || j.hostname || '';
+    const gServer = document.getElementById('gServer');
+    if (gServer && !gServer.value) gServer.value = j.publicHost || '';
+    updateGen();
     const up = j.uptime || 0;
     const fmt = (s) => Math.floor(s/3600) + 'j ' + Math.floor(s%3600/60) + 'm ' + (s%60) + 'd';
     document.getElementById('sysinfo').textContent = [
       'Host      : ' + j.hostname,
-      'Platform  : ' + j.platform + '/' + j.arch + ' · Node ' + j.node + ' · ssh-pingy v' + j.version,
-      'SSH Bin   : ' + (j.sshBinary || 'TIDAK DITEMUKAN (install openssh-client / pkg install openssh)'),
+      'Platform  : ' + j.platform + '/' + j.arch + ' · Node ' + j.node + ' · host-tunnel v' + j.version,
+      'Via       : ' + (j.via || 'host') + ' (langsung host ini, tanpa Pinggy)',
+      'Publik    : ' + (j.publicHost || '-') + ' · Bind ' + (j.bindHost || '-'),
+      'SSH Bin   : ' + (j.sshBinary || 'tidak ada (hanya perlu untuk CLI Termux: pkg install openssh)'),
       'Data Dir  : ' + (j.dataDir || '-'),
       'Uptime    : ' + fmt(up) + ' · PID ' + j.pid,
       'Tunnel    : ' + (j.tunnelCount || 0) + ' tersimpan',
@@ -934,7 +1063,7 @@ function parseListen(s, defPort = 5056) {
 }
 
 async function serve(opts) {
-  const token = process.env.PINGY_TOKEN || '';
+  const token = process.env.TUNNEL_TOKEN || process.env.PINGY_TOKEN || '';
   const dataDir = resolveDataDir();
   const manager = new TunnelManager(dataDir);
   manager.load();
@@ -968,7 +1097,7 @@ async function serve(opts) {
 
   function authed(req) {
     if (!token) return true;
-    const hdr = String(req.headers['x-pingy-token'] || '');
+    const hdr = String(req.headers['x-tunnel-token'] || req.headers['x-pingy-token'] || '');
     if (hdr && safeEqual(hdr, token)) return true;
     const auth = String(req.headers.authorization || '');
     if (/^bearer\s+/i.test(auth)) {
@@ -988,8 +1117,12 @@ async function serve(opts) {
       if (req.method === 'GET' && p === '/healthz') {
         return send(res, 200, {
           ok: true,
-          name: 'ssh-pingy',
+          name: 'host-tunnel',
           version: VERSION,
+          via: 'host',
+          previouslyPinggy: true,
+          publicHost: DEFAULT_SERVER,
+          bindHost: BIND_HOST,
           hostname: os.hostname(),
           platform: process.platform,
           arch: os.arch(),
@@ -1045,11 +1178,11 @@ async function serve(opts) {
 
       if (p.startsWith('/api/')) {
         if (token && !authed(req)) {
-          return send(res, 401, { error: 'login required — buka /login atau kirim header x-pingy-token' });
+          return send(res, 401, { error: 'login required — buka /login atau kirim header x-tunnel-token (x-pingy-token lama masih diterima)' });
         }
 
         if (req.method === 'GET' && p === '/api/tunnels') {
-          return send(res, 200, { sshBinary: SSH_BIN, tunnels: manager.list() });
+          return send(res, 200, { via: 'host', publicHost: DEFAULT_SERVER, bindHost: BIND_HOST, sshBinary: SSH_BIN, tunnels: manager.list() });
         }
 
         if (req.method === 'POST' && p === '/api/tunnels') {
@@ -1104,7 +1237,7 @@ async function serve(opts) {
     server.once('error', reject);
     server.listen(port, host, resolve);
   });
-  console.log(`Node SSH Pinggy ${VERSION} listening on http://${host}:${port} (ssh=${SSH_BIN || 'MISSING'}, data=${dataDir})`);
+  console.log(`Host Tunnel ${VERSION} listening on http://${host}:${port} (via host ini, publik=${DEFAULT_SERVER}, bind=${BIND_HOST}, data=${dataDir})`);
 }
 
 /* ---------------- CLI Expose / Termux ---------------- */
@@ -1119,7 +1252,7 @@ function runCliExpose(cfg) {
 
   process.on('SIGINT', () => {
     stopping = true;
-    console.log('\n[ssh-pingy] Menghentikan tunnel...');
+    console.log('\n[host-tunnel] Menghentikan tunnel...');
     if (activeChild) try { activeChild.kill('SIGTERM'); } catch {}
     setTimeout(() => process.exit(0), 300).unref();
   });
@@ -1132,8 +1265,8 @@ function runCliExpose(cfg) {
   return new Promise((resolve) => {
     const launch = () => {
       const args = buildSshArgs(cfg);
-      console.log(`[ssh-pingy] Expose ${cfg.host}:${cfg.localPort} (${cfg.mode.toUpperCase()}) -> ${cfg.server}:${cfg.sshPort}`);
-      console.log(`[ssh-pingy] Command: ${formatDisplayCommand(cfg)}`);
+      console.log(`[host-tunnel] Expose ${cfg.host}:${cfg.localPort} (${cfg.mode.toUpperCase()}) -> ${cfg.server}:${cfg.sshPort} (host ini)`);
+      console.log(`[host-tunnel] Command: ${formatDisplayCommand(cfg)}`);
       const child = spawn(SSH_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'] });
       activeChild = child;
       let printedHint = false;
@@ -1142,14 +1275,17 @@ function runCliExpose(cfg) {
         const text = stripAnsi(chunk.toString('utf8'));
         process.stdout.write(text);
         if (!printedHint) {
-          const urls = parseTunnelUrls(text, cfg.mode);
+          const allocated = parseAllocatedPort(text);
+          const urls = allocated
+            ? buildTunnelUrls(cfg, allocated)
+            : (cfg.remotePort ? buildTunnelUrls(cfg, cfg.remotePort) : parseTunnelUrls(text, cfg.mode));
           if (urls.length > 0) {
             printedHint = true;
             retries = 0;
             const hint = buildConnectHint(urls, cfg.mode);
-            console.log(`\n[ssh-pingy] TUNNEL AKTIF: ${urls.join(' | ')}`);
+            console.log(`\n[host-tunnel] TUNNEL AKTIF: ${urls.join(' | ')}`);
             if (cfg.mode === 'tcp' && hint) {
-              console.log(`[ssh-pingy] Contoh konek: ${hint}\n`);
+              console.log(`[host-tunnel] Contoh konek: ${hint}\n`);
             }
           }
         }
@@ -1158,12 +1294,16 @@ function runCliExpose(cfg) {
       child.stdout.on('data', onData);
       child.stderr.on('data', onData);
 
+      child.on('error', (err) => {
+        console.error(`[host-tunnel] SSH error: ${err.message}`);
+      });
+
       child.on('close', (code) => {
         activeChild = null;
         if (stopping || !cfg.reconnect) return resolve(code || 0);
         retries += 1;
         const waitSec = Math.min(60, Math.max(3, retries * 5));
-        console.log(`[ssh-pingy] Tunnel terputus (code=${code}), reconnect #${retries} dalam ${waitSec}d...`);
+        console.log(`[host-tunnel] Tunnel terputus (code=${code}), reconnect #${retries} dalam ${waitSec}d...`);
         setTimeout(() => { if (!stopping) launch(); }, waitSec * 1000);
       });
     };
@@ -1173,28 +1313,32 @@ function runCliExpose(cfg) {
 }
 
 /* ---------------- Arg Parser ---------------- */
-const HELP = `Node SSH Pinggy v${VERSION} — Expose layanan lokal (Termux SSH / TCP / HTTP / TLS)
+const HELP = `Host Tunnel v${VERSION} — Pengganti Pinggy di host ini (Termux SSH / TCP / HTTP / TLS)
 
 Pemakaian:
-  node pingy.js termux [port]                  Shortcut expose Termux SSH (default port 8022, TCP + auto-reconnect)
-  node pingy.js expose <port> [opsi]           Expose port lokal lewat Pinggy SSH
-  node pingy.js --serve --listen HOST:PORT     Jalankan Web UI + REST API (default 0.0.0.0:5056)
+  node pingy.js termux [port]                  Shortcut tunnel Termux SSH ke host ini (default port 8022, TCP + auto-reconnect)
+  node pingy.js expose <port> [opsi]           Tunnel port lokal lewat ssh -R ke sshd host ini
+  node pingy.js --serve --listen HOST:PORT     Jalankan Web UI + REST API di host ini (default 0.0.0.0:5056)
 
 Opsi expose:
-  --host HOST        Host lokal (default 127.0.0.1)
-  --mode MODE        tcp | http | tls (default tcp)
-  --server HOST      Server Pinggy (default a.pinggy.io)
-  --ssh-port PORT    Port SSH Pinggy (default 443)
-  --token TOKEN      Token akun Pinggy.io (opsional; bisa juga env PINGY_AUTH_TOKEN)
-  --reconnect        Auto-reconnect saat tunnel putus
+  --host HOST          Host lokal (default 127.0.0.1)
+  --mode MODE          tcp | http | tls (default tcp)
+  --server HOST        Host ini / IP publik host ini (default TUNNEL_PUBLIC_HOST, terakhir 127.0.0.1)
+  --ssh-port PORT      Port SSH sshd host ini (default 22, atau 2222 via mapping Docker host)
+  --remote-port PORT   Port publik yang diminta di host ini (default 0 = acak dari sshd)
+  --ssh-user USER      User sshd host ini (default root)
+  --token TOKEN        Diterima untuk kompatibilitas lama, tidak dipakai lagi
+  --reconnect          Auto-reconnect saat tunnel putus
 
-Env (mode --serve):
+Env:
+  TUNNEL_PUBLIC_HOST      Host publik tunnel: IP/domain host ini (mode serve & CLI)
+  TUNNEL_BIND_HOST        Interface listen port publik mode serve (default 0.0.0.0)
+  TUNNEL_SSH_PORT         Port sshd host ini untuk CLI (default 22)
+  TUNNEL_SSH_USER         User sshd host ini untuk CLI (default root)
   PINGY_PORT              Port Web UI (default 5056)
-  PINGY_TOKEN             Password login Web UI / API header x-pingy-token
+  PINGY_TOKEN             Password login Web UI / API header x-tunnel-token (x-pingy-token lama diterima)
   PINGY_DATA_DIR          Folder simpan konfigurasi tunnel (default /data/pingy)
-  PINGY_AUTO_EXPOSE_PORT  Auto-expose port ini saat server start (mis. 8022)
-  PINGY_AUTO_EXPOSE_MODE  Mode auto-expose (default tcp)
-  PINGY_AUTH_TOKEN        Token akun Pinggy.io default
+  TUNNEL_AUTO_EXPOSE_PORT Auto-expose port ini saat server start (mis. 8022; nama lama PINGY_AUTO_EXPOSE_* diterima)
 `;
 
 function parseArgs(argv) {
@@ -1207,7 +1351,9 @@ function parseArgs(argv) {
     mode: 'tcp',
     server: DEFAULT_SERVER,
     sshPort: DEFAULT_SSH_PORT,
-    authToken: process.env.PINGY_AUTH_TOKEN || '',
+    sshUser: DEFAULT_SSH_USER,
+    remotePort: 0,
+    authToken: '',
     reconnect: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -1221,6 +1367,8 @@ function parseArgs(argv) {
     else if (a === '--mode') o.mode = nxt();
     else if (a === '--server') o.server = nxt();
     else if (a === '--ssh-port') o.sshPort = nxt();
+    else if (a === '--ssh-user' || a === '--user') o.sshUser = nxt();
+    else if (a === '--remote-port' || a === '--public-port') o.remotePort = nxt();
     else if (a === '--token') o.authToken = nxt();
     else if (a.startsWith('--')) throw new Error('opsi tidak dikenal: ' + a);
     else if (!o.cmd && (a === 'termux' || a === 'expose')) o.cmd = a;
@@ -1249,7 +1397,8 @@ async function main() {
       localPort: port,
       server: o.server,
       sshPort: o.sshPort,
-      authToken: o.authToken,
+      sshUser: o.sshUser,
+      remotePort: o.remotePort,
       reconnect: true,
     });
     return runCliExpose(cfg);
@@ -1267,7 +1416,8 @@ async function main() {
       localPort: port,
       server: o.server,
       sshPort: o.sshPort,
-      authToken: o.authToken,
+      sshUser: o.sshUser,
+      remotePort: o.remotePort,
       reconnect: o.reconnect,
     });
     return runCliExpose(cfg);
@@ -1285,4 +1435,8 @@ if (require.main === module) {
     });
 }
 
-module.exports = { TunnelManager, validateTunnelInput, buildSshArgs, parseTunnelUrls, buildConnectHint };
+module.exports = {
+  TunnelManager, validateTunnelInput, buildSshArgs, parseTunnelUrls,
+  parseAllocatedPort, buildTunnelUrls, buildConnectHint,
+  isPinggyServer, resolvePublicHost, DEFAULT_SERVER, BIND_HOST,
+};

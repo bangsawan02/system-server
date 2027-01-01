@@ -12,7 +12,7 @@ projects/node-project/
 ├── README.md
 ├── front-proxy/         # proxy satu port publish (:8000 / $PORT)
 ├── gateway/             # proxy OpenCode /oc (:5055)
-├── pingy/               # Node SSH Pinggy tunnel manager (:5056, ROUTE=1 -> /pingy/)
+├── pingy/               # Host Tunnel (pengganti Pinggy, listen langsung di host ini) (:5056, ROUTE=1 -> /pingy/)
 └── xray/                # Xray VLESS+REALITY (:443)
 ```
 
@@ -23,7 +23,7 @@ projects/node-project/
 | `opencode` *(istimewa)* | `setsid opencode serve --port 4096` *(oleh `entrypoint.sh`)* | `4096` | **Dilindungi** — tidak ikut mati/restart saat `npm run restart` / `npm stop` |
 | `front-proxy` | `npm start` (`python3 front-proxy.py`) | `8000` / `$PORT` | Handoff mulus dari proses bootstrap `entrypoint.sh` |
 | `gateway` | `npm start` (`python3 main.py`) | `5055` | Proxy `/oc/` ke OpenCode `127.0.0.1:4096` |
-| `pingy` | `npm start` (`node pingy.js --serve`) | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy` |
+| `pingy` | `npm start` (`node pingy.js --serve`) | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy`; tunnel publiknya host ini sendiri (`TUNNEL_PUBLIC_HOST`), bukan Pinggy eksternal |
 | `xray` | `npm start` (`sh run.sh`) | `443` | Config/key tetap persisten di `/data/xray` |
 
 ## Perintah npm (Restart / Kelola Mudah)
