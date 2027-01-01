@@ -425,6 +425,16 @@ code,.mono{font-family:ui-monospace,monospace;font-size:12px;word-break:break-al
 .bar{height:10px;background:#2563eb;border-radius:3px;min-width:2px}
 .badge{display:inline-block;padding:2px 9px;border-radius:99px;background:#e0e7ff;font-size:12px}
 pre{white-space:pre-wrap;font-size:12px}
+*{box-sizing:border-box}
+.card{overflow-x:auto}
+@media (max-width:640px){
+header{padding:16px 12px}header h1{font-size:18px}
+main{margin:10px auto;padding:0 8px 32px}
+form{flex-direction:column}input[type=text]{min-width:0;width:100%}
+#b{width:100%}
+.card{padding:12px}
+td,th{padding:4px 5px;font-size:12px}
+}
 </style></head><body>
 <header><h1>Pingy Lite</h1><p>Cek website dari lokasi server ini: DNS &middot; TCP ping &middot; HTTP timing &middot; SSL &middot; domain. <span id="who"></span> <form method="post" action="./logout" style="display:inline;background:none;box-shadow:none;padding:0;margin-left:8px"><button type="submit" style="background:#1d4ed8;padding:4px 10px;font-size:12px">Logout</button></form></p></header>
 <main>
@@ -432,6 +442,16 @@ pre{white-space:pre-wrap;font-size:12px}
 <button type="submit" id="b">Check now</button></form>
 <div class="card"><h2>Sistem</h2><div id="sysinfo" style="white-space:pre-line;font-size:13px">memuat…</div></div>
 <div class="card"><h2>Cara pakai</h2><p style="font-size:13px;line-height:1.6;margin:0">Isi target lalu <b>Check now</b>: domain/URL (<code>example.com</code>, <code>https://example.com</code>) untuk report lengkap DNS–HTTP–SSL–domain, atau <code>host:port</code> (<code>1.1.1.1:443</code>, <code>myserver:22</code>) untuk cek satu port TCP. Status port: <b>open</b> = handshake sukses, <b>closed</b> = ditolak (RST), <b>filtered</b> = timeout (firewall di salah satu sisi). <a href="./help">Panduan lengkap &amp; API →</a></p></div>
+<div class="card"><h2>Rute tersedia</h2><table>
+<tr><td style="width:230px"><a href="./">./</a></td><td>Halaman utama: form cek + info sistem (login diperlukan bila token aktif)</td></tr>
+<tr><td><a href="./help">./help</a></td><td>Panduan cara pakai (publik)</td></tr>
+<tr><td><a href="./login">./login</a></td><td>Login gate (password = token server)</td></tr>
+<tr><td><code>POST ./logout</code></td><td>Keluar sesi</td></tr>
+<tr><td><a href="./healthz">./healthz</a></td><td>Status proses + info sistem</td></tr>
+<tr><td><code>GET ./api/check?target=example.com</code></td><td>Report lengkap JSON</td></tr>
+<tr><td><code>GET ./api/tcping?host=1.1.1.1&amp;port=443</code></td><td>TCP ping JSON</td></tr>
+<tr><td><code>GET ./api/scan?host=1.1.1.1&amp;ports=22,443</code></td><td>Scan port JSON</td></tr>
+</table><p style="font-size:12px;color:#64748b">Semua path relatif terhadap halaman ini — di publish lewat front-proxy semuanya berada di bawah <code>/pingy/</code>. API menerima cookie sesi login atau header <code>x-pingy-token</code>.</p></div>
 <div id="out"><p style="color:#64748b">Masukkan target lalu tekan Check now. Contoh port TCP mentah: <code>1.1.1.1:443</code></p></div>
 </main><script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

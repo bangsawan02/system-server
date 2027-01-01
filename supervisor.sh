@@ -52,6 +52,7 @@ login_page() { # status pesan-error?
 <html lang="id">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>System Server — Login</title>
 <style>
 body{font-family:sans-serif;padding:2rem 1rem;max-width:420px;margin:0 auto}
@@ -675,7 +676,7 @@ handle() {
                 /login) login_page 200 ;;
                 /logout) send_error 405 "logout harus POST" ;;
                 /)
-                    local html hn upst upfmt loadavg meminfo diskws
+                    local html hn upst upfmt loadavg meminfo diskws routes_rows
                     hn="$(hostname 2>/dev/null || echo '-')"
                     upst="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)"
                     upfmt="$((upst / 86400)) hari $(((upst % 86400) / 3600)) jam $(((upst % 3600) / 60)) menit"
@@ -684,17 +685,24 @@ handle() {
                     [ -n "$meminfo" ] || meminfo='-'
                     diskws="$(df -h "$WORKSPACE_DIR" 2>/dev/null | awk 'NR==2{print $4" bebas dari "$2}')"
                     [ -n "$diskws" ] || diskws='-'
+                    routes_rows=""
+                    if [ -f "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" ]; then
+                        routes_rows="$(jq -r 'to_entries[] | "<tr><td><a href=\"\(.key|@html)/\">\(.key|@html)/</a></td><td>Container project (127.0.0.1:\(.value))</td></tr>"' "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" 2>/dev/null)"
+                    fi
                     html="$(cat <<'HTMLEOF'
 <!DOCTYPE html>
 <html lang="id">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>System Server Status</title>
 <style>
-body{font-family:sans-serif;padding:1rem;max-width:640px}
+*{box-sizing:border-box}
+body{font-family:sans-serif;padding:1rem;max-width:720px;margin:0 auto}
 h1{font-size:1.25rem;margin-bottom:0.5rem}
+h2{font-size:1.05rem;margin:1.2rem 0 0.4rem}
 table{border-collapse:collapse;width:100%;margin-bottom:1rem}
-td,th{border:1px solid #ccc;padding:0.4rem;text-align:left}
+td,th{border:1px solid #ccc;padding:0.4rem;text-align:left;overflow-wrap:anywhere}
 th{background:#f4f4f4;width:40%}
 button{padding:0.6rem 1.2rem;font-size:1rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:4px}
 button:hover{background:#1d4ed8}
@@ -704,12 +712,21 @@ button:disabled{opacity:0.6;cursor:not-allowed}
 .run-row{margin-top:1rem;display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center}
 #projectInput{padding:0.45rem;border:1px solid #ccc;border-radius:4px;min-width:260px;font-size:1rem}
 .hint{font-size:0.85rem;color:#666}
+.table-wrap{overflow-x:auto}
+@media (max-width:640px){
+body{padding:0.6rem}
+h1{font-size:1.1rem}
+button{width:100%}
+.run-row{flex-direction:column;align-items:stretch}
+#projectInput{min-width:0;width:100%}
+td,th{padding:0.35rem;font-size:0.85rem}
+}
 </style>
 </head>
 <body>
 <h1>System Server</h1>
 <p class="auth-note">Kredensial sesi/token: <code>TOKEN_PLACEHOLDER</code> · <form method="post" action="/logout" style="display:inline"><button type="submit" style="padding:2px 10px;font-size:13px">Logout</button></form></p>
-<table>
+<div class="table-wrap"><table>
 <tr><th>Nama</th><td>system-server</td></tr>
 <tr><th>Versi</th><td>shell-1.0.0</td></tr>
 <tr><th>Hostname</th><td>HOSTNAME_PLACEHOLDER</td></tr>
@@ -721,7 +738,18 @@ button:disabled{opacity:0.6;cursor:not-allowed}
 <tr><th>Memori</th><td>MEMORY_PLACEHOLDER</td></tr>
 <tr><th>Disk workspace</th><td>DISK_PLACEHOLDER</td></tr>
 <tr><th>Repo</th><td id="repoInfo">memuat…</td></tr>
-</table>
+</table></div>
+<h2>Rute tersedia</h2>
+<div class="table-wrap"><table>
+<tr><th>Path</th><th>Keterangan</th></tr>
+<tr><td><code>/</code></td><td>Dashboard ini (login)</td></tr>
+<tr><td><code>/login</code> · <code>POST /logout</code></td><td>Login gate &amp; keluar sesi</td></tr>
+<tr><td><code>/healthz</code></td><td>Health check (tanpa auth)</td></tr>
+<tr><td><a href="/oc/">/oc/</a></td><td>OpenCode UI via gateway (port publish/front-proxy)</td></tr>
+<tr><td><a href="/xray">/xray</a></td><td>Info cara pakai Xray (statis dari front-proxy)</td></tr>
+ROUTES_PLACEHOLDER
+</table></div>
+<p class="hint">Baris project berasal dari <code>routes.json</code> yang ditulis supervisor 00-container. API system-server (Bearer/cookie sesi): <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
 <button id="syncBtn">Sinkronkan Repo Sekarang</button>
 <div class="run-row">
 <input id="projectInput" type="text" value="projects/00-container" aria-label="Path project di repo hasil sync">
@@ -828,6 +856,7 @@ HTMLEOF
                     html="${html//LOAD_PLACEHOLDER/$loadavg}"
                     html="${html//MEMORY_PLACEHOLDER/$meminfo}"
                     html="${html//DISK_PLACEHOLDER/$diskws}"
+                    html="${html//ROUTES_PLACEHOLDER/$routes_rows}"
                     send_response 200 "text/html" "$html";;
                 /info)
                     local rt="{"; local first=1 n
