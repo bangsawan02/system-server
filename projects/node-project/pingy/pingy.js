@@ -39,8 +39,13 @@
  * Env host ini:
  *   TUNNEL_PUBLIC_HOST   Host publik yang ditampilkan pada URL tunnel
  *                        (default: TUNNEL_HOST / PUBLIC_HOST, terakhir
- *                        127.0.0.1 untuk lokal). Isi IP/domain host ini bila
- *                        tunnel harus dijangkau dari luar.
+ *                        systemsrv-j6yixq6f.manus.space — URL publish host
+ *                        ini). Override per-deployment boleh diisi IP/domain
+ *                        host lain. Penggantian host publik juga bisa lewat
+ *                        PUT /api/settings (tersimpan di
+ *                        <dataDir>/settings.json): langsung berlaku untuk
+ *                        tunnel berjalan dan tetap berlaku setelah cukup
+ *                        `npm run restart -- pingy` — tanpa restart container.
  *   TUNNEL_BIND_HOST     Interface listen port publik (default 0.0.0.0;
  *                        set 127.0.0.1 bila hanya untuk akses lokal).
  *   TUNNEL_SSH_PORT      Port sshd host ini untuk mode CLI (default 22,
@@ -60,7 +65,14 @@ const { URL } = require('url');
 const VERSION = '3.0.0';
 const STARTED_AT = new Date().toISOString();
 const BIND_HOST = process.env.TUNNEL_BIND_HOST || '0.0.0.0';
-const DEFAULT_SERVER = envPublicHost();
+// Host publik bawaan host ini (URL publish https://systemsrv-j6yixq6f.manus.space/).
+// Di-override env TUNNEL_PUBLIC_HOST/TUNNEL_HOST/PUBLIC_HOST, atau runtime
+// settings (PUT /api/settings) yang tersimpan di data dir — lihat
+// TunnelManager.effectivePublicHost(). Mengubah env di compose butuh
+// restart container; mengubah settings/API cukup restart node pingy saja.
+const DEFAULT_PUBLIC_HOST = 'systemsrv-j6yixq6f.manus.space';
+const ENV_PUBLIC_HOST = envPublicHost();
+const DEFAULT_SERVER = ENV_PUBLIC_HOST || DEFAULT_PUBLIC_HOST;
 const DEFAULT_SSH_PORT =
   toPort(process.env.TUNNEL_SSH_PORT) || toPort(process.env.PINGY_SSH_PORT) || 22;
 const DEFAULT_SSH_USER = process.env.TUNNEL_SSH_USER || 'root';
@@ -71,9 +83,16 @@ function isPinggyServer(server) {
   return /(^|\.)pinggy\.(io|link)$/i.test(String(server || '').trim());
 }
 
+function isLoopbackHost(server) {
+  const s = String(server || '').trim().toLowerCase();
+  return s === '127.0.0.1' || s === 'localhost' || s === '0.0.0.0' || s === '::1';
+}
+
 function resolvePublicHost(server) {
   const s = String(server || '').trim();
-  if (!s || isPinggyServer(s)) return DEFAULT_SERVER;
+  // Kosong / Pinggy lama / loopback bawaan lama semuanya dianggap
+  // "belum disetel" dan dimigrasi ke host publik host ini.
+  if (!s || isPinggyServer(s) || isLoopbackHost(s)) return DEFAULT_SERVER;
   return s;
 }
 
@@ -82,7 +101,7 @@ function envPublicHost() {
     process.env.TUNNEL_PUBLIC_HOST || process.env.TUNNEL_HOST ||
     process.env.PUBLIC_HOST || process.env.PINGY_SERVER || '';
   const s = String(raw).trim();
-  if (!s || isPinggyServer(s)) return '127.0.0.1';
+  if (!s || isPinggyServer(s)) return '';
   return s;
 }
 
@@ -295,8 +314,76 @@ class TunnelManager {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.storeFile = path.join(dataDir, 'tunnels.json');
+    this.settingsFile = path.join(dataDir, 'settings.json');
+    this.settingsPublicHost = '';
     this.tunnels = new Map(); // id -> entry
     this.shuttingDown = false;
+  }
+
+  // Host publik efektif, urutan menang:
+  //   1. runtime settings (PUT /api/settings, tersimpan di data dir) —
+  //      bisa diganti tanpa restart container, cukup restart node;
+  //   2. env TUNNEL_PUBLIC_HOST/TUNNEL_HOST/PUBLIC_HOST;
+  //   3. server tersimpan per-tunnel bila bukan loopback/Pinggy;
+  //   4. DEFAULT_SERVER (bawaan: DEFAULT_PUBLIC_HOST).
+  effectivePublicHost(entry = null) {
+    if (this.settingsPublicHost) return this.settingsPublicHost;
+    if (ENV_PUBLIC_HOST) return ENV_PUBLIC_HOST;
+    if (entry && entry.cfg.server && !isLoopbackHost(entry.cfg.server) && !isPinggyServer(entry.cfg.server)) {
+      return entry.cfg.server;
+    }
+    return DEFAULT_SERVER;
+  }
+
+  loadSettings() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8'));
+      const host = String((raw && raw.publicHost) || '').trim();
+      if (host && SERVER_RE.test(host) && !host.startsWith('-')) {
+        this.settingsPublicHost = host;
+      }
+    } catch {}
+  }
+
+  saveSettings() {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const tmp = `${this.settingsFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ publicHost: this.settingsPublicHost }, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, this.settingsFile);
+    } catch {}
+  }
+
+  setPublicHost(rawHost) {
+    const host = String(rawHost || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    if (!host || host.startsWith('-') || !SERVER_RE.test(host)) {
+      throw new Error('host publik tidak valid (isi IP/domain host ini, tanpa port/path)');
+    }
+    if (isPinggyServer(host)) throw new Error('host publik bukan lagi Pinggy — isi host ini');
+    this.settingsPublicHost = host;
+    this.saveSettings();
+    for (const entry of this.tunnels.values()) {
+      entry.cfg.server = this.effectivePublicHost(entry);
+      if (entry.status === 'running' && entry.allocatedPort) {
+        entry.urls = buildTunnelUrls(entry.cfg, entry.allocatedPort);
+        entry.connectHint = buildConnectHint(entry.urls, entry.cfg.mode);
+      }
+      pushLog(entry, `Host publik diganti ke ${host} (tanpa restart container)`);
+    }
+    this.save();
+    return this.settingsView();
+  }
+
+  settingsView() {
+    return {
+      publicHost: this.effectivePublicHost(),
+      settingsPublicHost: this.settingsPublicHost || null,
+      envPublicHost: ENV_PUBLIC_HOST || null,
+      defaultServer: DEFAULT_SERVER,
+      defaultPublicHost: DEFAULT_PUBLIC_HOST,
+      bindHost: BIND_HOST,
+      via: 'host',
+    };
   }
 
   load() {
@@ -350,13 +437,15 @@ class TunnelManager {
   }
 
   publicView(entry) {
+    const publicHost = this.effectivePublicHost(entry);
     return {
       id: entry.id,
       name: entry.cfg.name,
       mode: entry.cfg.mode,
       host: entry.cfg.host,
       localPort: entry.cfg.localPort,
-      server: entry.cfg.server,
+      server: publicHost,
+      publicHost,
       sshPort: entry.cfg.sshPort,
       sshUser: entry.cfg.sshUser || DEFAULT_SSH_USER,
       remotePort: entry.cfg.remotePort || 0,
@@ -370,7 +459,7 @@ class TunnelManager {
       pid: entry.pid,
       urls: entry.urls,
       connectHint: entry.connectHint,
-      sshCommand: formatDisplayCommand(entry.cfg),
+      sshCommand: formatDisplayCommand({ ...entry.cfg, server: publicHost }),
       startedAt: entry.startedAt,
       lastError: entry.lastError,
       restarts: entry.restarts,
@@ -428,7 +517,7 @@ class TunnelManager {
             mode: envMode,
             host: envHost,
             localPort: envPort,
-            server: DEFAULT_SERVER,
+            server: this.effectivePublicHost(),
             sshPort: DEFAULT_SSH_PORT,
             sshUser: DEFAULT_SSH_USER,
             remotePort: toPort(process.env.TUNNEL_AUTO_EXPOSE_REMOTE_PORT) || 0,
@@ -494,7 +583,7 @@ class TunnelManager {
       const addr = listener.address();
       entry.allocatedPort = addr && typeof addr === 'object' ? addr.port : wantPort;
       entry.pid = process.pid;
-      entry.urls = buildTunnelUrls(entry.cfg, entry.allocatedPort);
+      entry.urls = buildTunnelUrls({ ...entry.cfg, server: this.effectivePublicHost(entry) }, entry.allocatedPort);
       entry.connectHint = buildConnectHint(entry.urls, entry.cfg.mode);
       entry.status = 'running';
       entry.restarts = 0;
@@ -754,6 +843,8 @@ node pingy.js --serve --listen 0.0.0.0:5056   # Web UI/API di host ini</pre>
 <table>
 <tr><th>Endpoint</th><th>Keterangan</th></tr>
 <tr><td><code>GET ./healthz</code></td><td>Status proses, host publik &amp; bind host ini (publik)</td></tr>
+<tr><td><code>GET ./api/settings</code></td><td>Host publik efektif (runtime settings / env / bawaan) — tanpa restart container</td></tr>
+<tr><td><code>PUT ./api/settings</code></td><td>Ganti host publik (JSON: <code>{publicHost}</code>); tersimpan di data dir, langsung berlaku, cukup restart node bila perlu</td></tr>
 <tr><td><code>GET ./api/tunnels</code></td><td>Daftar semua tunnel host ini</td></tr>
 <tr><td><code>POST ./api/tunnels</code></td><td>Buat + jalankan tunnel baru (JSON: <code>name, mode, host, localPort, server, remotePort, sshUser, reconnect, autoStart</code>; field lama <code>sshPort/authToken</code> diterima tapi tidak dipakai mode serve)</td></tr>
 <tr><td><code>POST ./api/tunnels/:id/start|stop|restart</code></td><td>Kontrol tunnel</td></tr>
@@ -842,6 +933,19 @@ const INDEX_PAGE = `<!doctype html><html lang="id"><head><meta charset="utf-8"><
     <label class="chk"><input id="gLoop" type="checkbox" checked onchange="updateGen()"> Loop auto-reconnect di Termux</label>
     <div style="margin-top:8px" class="row"><button type="button" class="sec sm" onclick="copyText(document.getElementById('genCmd').textContent, this)">Salin Perintah Termux</button></div>
     <pre id="genCmd"></pre>
+  </div>
+
+  <div class="card">
+    <h2>Host Publik (tanpa restart container)</h2>
+    <p class="muted" style="margin:0 0 8px">Host pada URL tunnel. Perubahan tersimpan di server dan langsung berlaku — cukup restart node ini bila perlu, <b>tanpa restart container</b>. Bawaan: <code>systemsrv-j6yixq6f.manus.space</code>.</p>
+    <form id="settingsForm">
+      <div class="grid">
+        <div><label>Host Publik / IP</label><input id="sPublicHost" required placeholder="systemsrv-j6yixq6f.manus.space"></div>
+      </div>
+      <div class="row" style="margin-top:10px"><button type="submit">Simpan Host Publik</button></div>
+      <div id="settingsErr" style="color:#b91c1c;font-size:13px;margin-top:8px"></div>
+      <div id="settingsOk" style="color:#166534;font-size:13px;margin-top:8px"></div>
+    </form>
   </div>
 
   <div class="card">
@@ -1024,6 +1128,8 @@ function loadHealth() {
     if (fServer && !fServer.value) fServer.value = j.publicHost || j.hostname || '';
     const gServer = document.getElementById('gServer');
     if (gServer && !gServer.value) gServer.value = j.publicHost || '';
+    const sHost = document.getElementById('sPublicHost');
+    if (sHost && document.activeElement !== sHost) sHost.value = j.publicHost || '';
     updateGen();
     const up = j.uptime || 0;
     const fmt = (s) => Math.floor(s/3600) + 'j ' + Math.floor(s%3600/60) + 'm ' + (s%60) + 'd';
@@ -1040,6 +1146,24 @@ function loadHealth() {
     ].join('\\n');
   }).catch(() => {});
 }
+
+document.getElementById('settingsForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('settingsErr');
+  const okEl = document.getElementById('settingsOk');
+  errEl.textContent = ''; okEl.textContent = '';
+  try {
+    const data = await api('api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ publicHost: document.getElementById('sPublicHost').value.trim() }),
+    });
+    okEl.textContent = 'Host publik disimpan: ' + (data.settings ? data.settings.publicHost : '-');
+    loadHealth();
+    loadTunnels();
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+};
 
 updateGen();
 loadHealth();
@@ -1067,6 +1191,7 @@ async function serve(opts) {
   const dataDir = resolveDataDir();
   const manager = new TunnelManager(dataDir);
   manager.load();
+  manager.loadSettings();
   manager.startAutoTunnels();
 
   const attempts = new Map(); // ip -> { count, resetAt }
@@ -1121,7 +1246,9 @@ async function serve(opts) {
           version: VERSION,
           via: 'host',
           previouslyPinggy: true,
-          publicHost: DEFAULT_SERVER,
+          publicHost: manager.effectivePublicHost(),
+          settingsPublicHost: manager.settingsPublicHost || null,
+          envPublicHost: ENV_PUBLIC_HOST || null,
           bindHost: BIND_HOST,
           hostname: os.hostname(),
           platform: process.platform,
@@ -1181,8 +1308,20 @@ async function serve(opts) {
           return send(res, 401, { error: 'login required — buka /login atau kirim header x-tunnel-token (x-pingy-token lama masih diterima)' });
         }
 
+        if (p === '/api/settings') {
+          if (req.method === 'GET') {
+            return send(res, 200, { settings: manager.settingsView(), sshBinary: SSH_BIN });
+          }
+          if (req.method === 'PUT' || req.method === 'POST' || req.method === 'PATCH') {
+            const raw = await readBody(req);
+            const body = raw ? JSON.parse(raw) : {};
+            const settings = manager.setPublicHost(body.publicHost);
+            return send(res, 200, { settings });
+          }
+        }
+
         if (req.method === 'GET' && p === '/api/tunnels') {
-          return send(res, 200, { via: 'host', publicHost: DEFAULT_SERVER, bindHost: BIND_HOST, sshBinary: SSH_BIN, tunnels: manager.list() });
+          return send(res, 200, { via: 'host', publicHost: manager.effectivePublicHost(), bindHost: BIND_HOST, sshBinary: SSH_BIN, tunnels: manager.list() });
         }
 
         if (req.method === 'POST' && p === '/api/tunnels') {
@@ -1323,7 +1462,7 @@ Pemakaian:
 Opsi expose:
   --host HOST          Host lokal (default 127.0.0.1)
   --mode MODE          tcp | http | tls (default tcp)
-  --server HOST        Host ini / IP publik host ini (default TUNNEL_PUBLIC_HOST, terakhir 127.0.0.1)
+  --server HOST        Host ini / IP publik host ini (default TUNNEL_PUBLIC_HOST, terakhir systemsrv-j6yixq6f.manus.space)
   --ssh-port PORT      Port SSH sshd host ini (default 22, atau 2222 via mapping Docker host)
   --remote-port PORT   Port publik yang diminta di host ini (default 0 = acak dari sshd)
   --ssh-user USER      User sshd host ini (default root)
@@ -1331,7 +1470,7 @@ Opsi expose:
   --reconnect          Auto-reconnect saat tunnel putus
 
 Env:
-  TUNNEL_PUBLIC_HOST      Host publik tunnel: IP/domain host ini (mode serve & CLI)
+  TUNNEL_PUBLIC_HOST      Host publik tunnel: IP/domain host ini (mode serve & CLI; default bawaan systemsrv-j6yixq6f.manus.space. Bisa juga diganti runtime via PUT /api/settings — tersimpan di data dir, cukup restart node, tanpa restart container)
   TUNNEL_BIND_HOST        Interface listen port publik mode serve (default 0.0.0.0)
   TUNNEL_SSH_PORT         Port sshd host ini untuk CLI (default 22)
   TUNNEL_SSH_USER         User sshd host ini untuk CLI (default root)
@@ -1438,5 +1577,6 @@ if (require.main === module) {
 module.exports = {
   TunnelManager, validateTunnelInput, buildSshArgs, parseTunnelUrls,
   parseAllocatedPort, buildTunnelUrls, buildConnectHint,
-  isPinggyServer, resolvePublicHost, DEFAULT_SERVER, BIND_HOST,
+  isPinggyServer, isLoopbackHost, resolvePublicHost,
+  DEFAULT_SERVER, DEFAULT_PUBLIC_HOST, ENV_PUBLIC_HOST, BIND_HOST,
 };

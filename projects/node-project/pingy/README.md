@@ -16,9 +16,9 @@ log, auto-start/persist — hanya endpoint publiknya **host ini sendiri**.
 | Runtime | Native Node.js >= 18, tanpa dependensi npm (`ssh` hanya dipakai mode CLI) |
 | Port Web UI | `5056` (env `PINGY_PORT`) |
 | Rute `front-proxy` | `/pingy/` (prefix di-strip) |
-| Endpoint publik tunnel | Port teralokasi **di host ini** (`TUNNEL_BIND_HOST`, default `0.0.0.0`), ditampilkan sebagai `TUNNEL_PUBLIC_HOST` |
+| Endpoint publik tunnel | Port teralokasi **di host ini** (`TUNNEL_BIND_HOST`, default `0.0.0.0`); host pada URL default `systemsrv-j6yixq6f.manus.space`, bisa diganti runtime (lihat bawah) tanpa restart container |
 | Login | `PINGY_TOKEN`/`TUNNEL_TOKEN` (default diteruskan dari `SERVER_TOKEN`), cookie sesi HttpOnly (`pingy_session`, tetap kompatibel) atau header `x-tunnel-token` (`x-pingy-token` lama diterima) |
-| Data persisten | `${TUNNEL_DATA_DIR:-/data/pingy}/tunnels.json` (env lama `PINGY_DATA_DIR` diterima; fallback `./data/tunnels.json`) |
+| Data persisten | `${TUNNEL_DATA_DIR:-/data/pingy}/tunnels.json` + `settings.json` (host publik runtime) (env lama `PINGY_DATA_DIR` diterima; fallback `./data/…`) |
 
 ## Cara kerja
 
@@ -68,7 +68,7 @@ bind non-localhost.
 
 `tunnels.json` lama (`server: a.pinggy.io`, `sshPort: 443`, token akun
 Pinggy) dimigrasi otomatis saat dimuat: server menjadi host publik ini
-(`TUNNEL_PUBLIC_HOST`, terakhir `127.0.0.1`), port SSH menjadi sshd host
+(`TUNNEL_PUBLIC_HOST`, terakhir `systemsrv-j6yixq6f.manus.space`), port SSH menjadi sshd host
 ini (`TUNNEL_SSH_PORT`, default `22`), token Pinggy dikosongkan. Field API
 lama `server`/`sshPort`/`authToken` tetap diterima (tapi tidak dipakai mode
 serve) agar client lama tidak rusak.
@@ -78,6 +78,8 @@ serve) agar client lama tidak rusak.
 - `GET /` — Dashboard kelola tunnel, preset Termux SSH / Server SSH / Web Lokal, generator one-liner Termux ke host ini, & log live
 - `GET /help` — Panduan expose via host ini (publik)
 - `GET /healthz` — Status proses + `via`, `publicHost`, `bindHost` (publik)
+- `GET /api/settings` — Host publik efektif (runtime settings / env / bawaan)
+- `PUT /api/settings` — Ganti host publik (`{"publicHost":"<IP/domain>"}`); tersimpan di `${dataDir}/settings.json`, langsung berlaku untuk tunnel berjalan — **tanpa restart container**, cukup restart node bila perlu (`npm run restart -- pingy`)
 - `GET /api/tunnels` — Daftar tunnel (`via`, `allocatedPort`, `bindHost`, `publicHost`)
 - `POST /api/tunnels` — Buat & jalankan tunnel baru (JSON: `name, mode, host, localPort, server, remotePort, sshUser, reconnect, autoStart`)
 - `POST /api/tunnels/:id/start|stop|restart` — Kontrol tunnel
@@ -96,7 +98,7 @@ npm run logs -- pingy
 
 | Env | Default | Fungsi |
 |---|---|---|
-| `TUNNEL_PUBLIC_HOST` | `TUNNEL_HOST`/`PUBLIC_HOST`, terakhir `127.0.0.1` | Host publik pada URL tunnel (isi IP/domain host ini untuk akses luar) |
+| `TUNNEL_PUBLIC_HOST` | `TUNNEL_HOST`/`PUBLIC_HOST`, terakhir `systemsrv-j6yixq6f.manus.space` | Host publik pada URL tunnel. Untuk deployment lain isi IP/domain host itu, atau lebih baik pakai runtime `PUT /api/settings` (tidak perlu restart container; env compose baru terbaca setelah container dibuat ulang) |
 | `TUNNEL_BIND_HOST` | `0.0.0.0` | Interface listen port publik tunnel |
 | `TUNNEL_SSH_PORT` | `22` | Port sshd host ini (mode CLI) |
 | `TUNNEL_SSH_USER` | `root` | User sshd host ini (mode CLI) |
