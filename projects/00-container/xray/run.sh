@@ -8,10 +8,40 @@
 # ${XRAY_DATA_DIR:-/data/xray}/ (config.json & client.txt, mode 600).
 # Config dibuat otomatis pada run pertama; hapus config.json untuk membuat
 # ulang UUID/key baru.
-set -euo pipefail
+set -eu
+# pipefail hanya opsional: didukung bash (host native) dan ash baru
+# (container alpine), tapi tidak semua sh — gagal di sini tidak boleh
+# menggagalkan start. Script ini selain baris ini kompatibel POSIX sh:
+# di alpine dijalankan sebagai `sh run.sh`, di native tetap bash.
+(set -o pipefail) 2>/dev/null && set -o pipefail || true
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 log() { printf '[xray] %s\n' "$*" >&2; }
+
+# Unduh file: curl bila tersedia (host native), else python3 urllib
+# (container alpine — base image sengaja tanpa curl agar build tidak
+# perlu layer apt/apk). Argumen setelah outfile diteruskan ke curl saja
+# (mis. header Accept untuk GitHub API); jalur python mengabaikannya.
+http_get() { # url outfile [curl-args...]
+    local url="$1" out="$2"; shift 2
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 "$@" -o "$out" "$url"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$url" "$out" <<'PYEOF'
+import shutil, sys, urllib.request
+url, out = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(url, headers={"User-Agent": "xray-downloader"})
+try:
+    with urllib.request.urlopen(req) as r, open(out, "wb") as f:
+        shutil.copyfileobj(r, f)
+except Exception as e:
+    print(f"unduh gagal ({url}): {e}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+    else
+        log "butuh curl atau python3 untuk mengunduh $url"; return 1
+    fi
+}
 
 # --- Binary -----------------------------------------------------------------
 asset_name() {
@@ -38,8 +68,8 @@ download_binary() {
     if [ "$version" = "latest" ]; then
         local api_json
         api_json="$(mktemp /tmp/xray-release.XXXXXX.json)"
-        curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/XTLS/Xray-core/releases/latest" -o "$api_json" || { rm -f "$api_json"; return 1; }
+        http_get "https://api.github.com/repos/XTLS/Xray-core/releases/latest" "$api_json" \
+            -H 'Accept: application/vnd.github+json' || { rm -f "$api_json"; return 1; }
         if command -v python3 >/dev/null 2>&1; then
             tag="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tag_name",""))' "$api_json")"
         elif command -v jq >/dev/null 2>&1; then
@@ -60,11 +90,11 @@ download_binary() {
     local base_url="https://github.com/XTLS/Xray-core/releases/download/$tag"
     local tmp; tmp="$(mktemp -d /tmp/xraydl.XXXXXX)" || return 1
     log "mengunduh Xray $tag ($asset)..."
-    if ! curl -fsSL --retry 3 -o "$tmp/$asset" "$base_url/$asset"; then
+    if ! http_get "$base_url/$asset" "$tmp/$asset"; then
         rm -rf "$tmp"; log "gagal mengunduh $asset"; return 1
     fi
     # Verifikasi SHA-256 dari file .dgst resmi bila tersedia.
-    if curl -fsSL --retry 3 -o "$tmp/$asset.dgst" "$base_url/$asset.dgst" 2>/dev/null; then
+    if http_get "$base_url/$asset.dgst" "$tmp/$asset.dgst" 2>/dev/null; then
         local expected actual
         expected="$(sed -n 's/^SHA2-256= *//p' "$tmp/$asset.dgst" | tr -d '\r' | head -1)"
         if [ -n "$expected" ]; then

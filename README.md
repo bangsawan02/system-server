@@ -98,9 +98,16 @@ langsung di `http://localhost:4096/`.
 | Dashboard browser | `GET /` (login gate `/login`, info sistem, tombol Sync + Jalankan) |
 
 Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
-`jq`, `tar`, Python 3 dasar, Podman, dan binary OpenCode. Node.js, pip/venv
-Python, dan deps aux Podman (`iproute2`/`nftables`) dipasang supervisor
-on-demand. Service Podman dihidupkan
+`jq`, `tar`, Python 3 dasar, Podman, dan binary OpenCode. Node.js dan
+pip/venv Python dipasang supervisor on-demand; `iproute2`/`nftables`
+sengaja tidak dipasang (semua container project host-network, tidak ada
+jalur boot yang membutuhkannya — memasangnya tiap cold start adalah
+penyebab publish terasa sampai 4 menit). Build ulang Docker memakai
+cache-mount BuildKit (arsip apt + tarball OpenCode) agar unduhan tidak
+diulang selama cache builder masih ada; Containerfile project
+00-container memakai base alpine (`python:3.12-alpine`) tanpa layer
+`apt-get`, jadi build runtime di Podman hanya pull + COPY.
+Service Podman dihidupkan
 project `projects/00-container` (socket Unix lokal saja); Docker daemon
 tidak dipasang karena tidak bisa jalan normal di kernel gVisor. Compiler, Go, serta toolchain
 lain tidak dipasang saat build image; pasang hanya bila project membutuhkannya.

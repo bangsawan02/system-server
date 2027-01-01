@@ -2,7 +2,10 @@
 # OpenCode server sendiri SENGAJA tetap native di luar Podman (dijalankan
 # entrypoint, binary di opencode/opencode) — container ini hanya proxy-nya
 # dan mencapai upstream lewat network host (127.0.0.1:4096).
-FROM python:3.12-slim-bookworm
+# Base alpine (stdlib saja; unduhan OpenCode via urllib dan di container
+# ini dimatikan): tarikan pertama 18 MB vs 45 MB slim-bookworm (terukur),
+# build hanya pull + COPY.
+FROM python:3.12-alpine
 
 # Upstream adalah OpenCode native di host (127.0.0.1:4096); jangan unduh
 # binary 274 MB di dalam container.

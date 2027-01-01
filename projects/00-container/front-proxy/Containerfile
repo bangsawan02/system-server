@@ -6,7 +6,10 @@
 #   path system           -> supervisor.sh internal (127.0.0.1:8001)
 # Daftar route dibaca dari ROUTES_FILE (volume state supervisor, di-mount
 # read-only oleh run.sh 00-container saat menjalankan container ini).
-FROM python:3.12-slim-bookworm
+# Base alpine (stdlib saja, tanpa apt di image): tarikan pertama saat
+# publish jauh lebih kecil dari slim-bookworm (18 MB vs 45 MB terkompresi,
+# terukur di registry) dan build-nya hanya pull + COPY satu file.
+FROM python:3.12-alpine
 
 COPY front-proxy.py /app/front-proxy.py
 

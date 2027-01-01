@@ -50,10 +50,10 @@ proxy native sebelumnya.
 
 | Nama | Image (dibangun sekali) | Port | Volume |
 |---|---|---|---|
-| `ss-gateway` | `localhost/ss-gateway` dari `gateway/Containerfile` (`python:3-slim` + `main.py`) | 5055 (host) | — |
-| `ss-xray` | `localhost/ss-xray` dari `xray/Containerfile` (`python:3-slim` + `run.sh`) | 443 (host) | `/data/xray`, `/data/toolchains/xray` |
+| `ss-gateway` | `localhost/ss-gateway` dari `gateway/Containerfile` (`python:3.12-alpine` + `main.py`) | 5055 (host) | — |
+| `ss-xray` | `localhost/ss-xray` dari `xray/Containerfile` (`python:3.12-alpine` + `run.sh`, tanpa layer apt; unduhan via curl/python3) | 443 (host) | `/data/xray`, `/data/toolchains/xray` |
 | `ss-pingy` | `localhost/ss-pingy` dari `pingy/Containerfile` (`node:22-alpine` + `pingy.js`) | 5056 (host) | — |
-| `ss-front-proxy` | `localhost/ss-front-proxy` dari `front-proxy/Containerfile` (`python:3-slim` + `front-proxy.py`) | 8000/`PORT` (publish) | `/data/container-runtime/routes` (ro, routes.json) |
+| `ss-front-proxy` | `localhost/ss-front-proxy` dari `front-proxy/Containerfile` (`python:3.12-alpine` + `front-proxy.py`) | 8000/`PORT` (publish) | `/data/container-runtime/routes` (ro, routes.json) |
 
 Semuanya `--network host` (+ `--cgroups=disabled` hanya bila terdeteksi
 gVisor), jadi port & alamat yang terlihat dari luar identik dengan

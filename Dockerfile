@@ -3,10 +3,15 @@
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
 # Image ramping: hanya utilitas inti server, Python3 dasar, Podman, dan
-# binary OpenCode yang baked. Node.js, pip/venv Python, dan deps aux Podman
-# (iproute2/nftables) TIDAK baked — supervisor memasangnya on-demand setelah
-# publish (Node/Go ke cache /data/toolchains, paket apt via ensure_runtime /
-# ensure_packages), jadi image kecil dan tidak mengunduh ulang tiap publish.
+# binary OpenCode yang baked. Node.js, pip/venv Python TIDAK baked —
+# supervisor memasangnya on-demand setelah publish (Node/Go ke cache
+# /data/toolchains, paket apt via ensure_runtime), jadi image kecil.
+# iproute2/nftables tidak dipasang sama sekali: semua container project
+# memakai network host dan tidak ada jalur publish yang memanggil ip/nft,
+# jadi apt untuk itu hanya mengulur cold start tiap publish.
+# Build ulang dipercepat cache-mount BuildKit (apt archives/lists +
+# tarball OpenCode 134 MB): unduhan tidak diulang selama cache builder
+# masih ada — build dingin pertama tetap membayar unduhan penuh.
 # Docker (dockerd) sengaja TIDAK dipasang: di kernel gVisor daemon bisa
 # dipaksa naik tetapi `docker run` gagal (runc tidak bisa mount cgroup) —
 # runtime container yang dipakai adalah Podman (crun).
@@ -48,20 +53,27 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Sengaja TIDAK di sini: gnupg (hanya untuk repo NodeSource), nodejs+npm
 # (ensure_runtime mengunduh ke /data/toolchains), python3-pip/python3-venv
 # (ensure_runtime memasangnya bila project membutuhkannya), iproute2/nftables
-# (ensure_packages supervisor memasangnya saat runtime bila kurang).
+# (tidak dibutuhkan: semua container project host-network).
 # iptables/uidmap/slirp4netns/fuse-overlayfs tidak ditulis eksplisit karena
 # itu Depends keras paket podman di Debian — apt tetap memasangnya sebagai
 # dependensi podman core yang dipertahankan.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Cache-mount: arsip .deb + daftar paket bertahan antar-build di builder,
+# jadi build ulang tidak mengunduh ulang paket podman dkk. Isi mount tidak
+# masuk image, jadi `apt-get clean`/hapus lists lama tidak diperlukan lagi.
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git \
         openssh-server openssh-client \
         bash socat jq tar xz-utils util-linux \
         python3 \
-        podman \
-        && apt-get clean && rm -rf /var/lib/apt/lists/*
+        podman
 
 # --- Binary OpenCode: diunduh saat build, publish langsung siap ---------------
-RUN set -eu; \
+# Tarball (134 MB) disimpan di cache-mount: build ulang dengan versi yang
+# sama melewati unduhan sepenuhnya; hanya versi/arch baru yang mengunduh.
+RUN --mount=type=cache,target=/root/.cache/opencode-dl,sharing=locked \
+    set -eu; \
     arch="${TARGETARCH:-}"; \
     if [ -z "$arch" ]; then \
         case "$(uname -m)" in \
@@ -78,13 +90,19 @@ RUN set -eu; \
     oc_version="${OPENCODE_VERSION}"; \
     case "$oc_version" in v*) ;; *) oc_version="v${oc_version}";; esac; \
     url="https://github.com/anomalyco/opencode/releases/download/${oc_version}/opencode-linux-${oc_arch}.tar.gz"; \
-    echo "Mengunduh OpenCode ${oc_version} (${oc_arch}) dari ${url}"; \
-    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; \
-    curl -fsSL --retry 3 -o "$tmp/opencode.tar.gz" "$url"; \
-    if [ -n "${OPENCODE_SHA256:-}" ]; then \
-        echo "${OPENCODE_SHA256}  $tmp/opencode.tar.gz" | sha256sum -c -; \
+    cache_tgz="/root/.cache/opencode-dl/opencode-${oc_version}-linux-${oc_arch}.tar.gz"; \
+    if [ -s "$cache_tgz" ]; then \
+        echo "Memakai tarball OpenCode dari cache build: $cache_tgz"; \
+    else \
+        echo "Mengunduh OpenCode ${oc_version} (${oc_arch}) dari ${url}"; \
+        curl -fsSL --retry 3 -o "$cache_tgz.tmp" "$url"; \
+        mv "$cache_tgz.tmp" "$cache_tgz"; \
     fi; \
-    mkdir -p "$tmp/oc"; tar -xzf "$tmp/opencode.tar.gz" -C "$tmp/oc"; \
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; \
+    if [ -n "${OPENCODE_SHA256:-}" ]; then \
+        echo "${OPENCODE_SHA256}  $cache_tgz" | sha256sum -c -; \
+    fi; \
+    mkdir -p "$tmp/oc"; tar -xzf "$cache_tgz" -C "$tmp/oc"; \
     bin="$(find "$tmp/oc" -type f -name opencode | head -n 1)"; \
     [ -n "$bin" ]; \
     install -m 0755 "$bin" /usr/local/bin/opencode; \

@@ -94,8 +94,13 @@ ensure_packages() {
     command -v podman >/dev/null 2>&1 || missing="$missing podman"
     [ "$ENABLE_DOCKERD" = "1" ] && { command -v dockerd >/dev/null 2>&1 || missing="$missing docker.io"; }
     command -v crun >/dev/null 2>&1 || missing="$missing crun"
-    command -v ip >/dev/null 2>&1 || missing="$missing iproute2"
-    command -v nft >/dev/null 2>&1 || missing="$missing nftables"
+    # iproute2/nftables SENGAJA tidak disyaratkan: semua container project
+    # memakai network host (bridge tidak dipakai; di gVisor memang tidak
+    # jalan) dan ip/nft tidak dipanggil jalur publish mana pun. Memaksanya
+    # terpasang berarti apt-get update+install di SETIAP cold start —
+    # layer image publish selalu segar — dan itulah biang publish
+    # berasa sampai 4 menit. Bila project kelak butuh ip/nft, pasang
+    # on-demand di project itu sendiri, bukan di gerbang boot.
     [ -x /usr/sbin/iptables-legacy ] || command -v iptables >/dev/null 2>&1 || missing="$missing iptables"
     command -v newuidmap >/dev/null 2>&1 || missing="$missing uidmap"
     command -v slirp4netns >/dev/null 2>&1 || missing="$missing slirp4netns"
