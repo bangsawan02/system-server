@@ -66,10 +66,13 @@ download_binary() {
     local asset tag version="${XRAY_VERSION:-latest}"
     asset="$(asset_name)" || return 1
     if [ "$version" = "latest" ]; then
-        local api_json
-        api_json="$(mktemp /tmp/xray-release.XXXXXX.json)"
+        local api_json api_dir
+        # mktemp busybox (container alpine) menolak template bersufiks
+        # seperti ".XXXXXX.json", jadi JSON diletakkan dalam direktori mktemp -d.
+        api_dir="$(mktemp -d /tmp/xrayrel.XXXXXX)" || return 1
+        api_json="$api_dir/release.json"
         http_get "https://api.github.com/repos/XTLS/Xray-core/releases/latest" "$api_json" \
-            -H 'Accept: application/vnd.github+json' || { rm -f "$api_json"; return 1; }
+            -H 'Accept: application/vnd.github+json' || { rm -rf "$api_dir"; return 1; }
         if command -v python3 >/dev/null 2>&1; then
             tag="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tag_name",""))' "$api_json")"
         elif command -v jq >/dev/null 2>&1; then
@@ -77,7 +80,7 @@ download_binary() {
         else
             tag="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$api_json" | head -1)"
         fi
-        rm -f "$api_json"
+        rm -rf "$api_dir"
     else
         tag="$version"
         case "$tag" in v*) ;; *) tag="v$tag" ;; esac
