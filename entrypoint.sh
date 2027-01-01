@@ -4,7 +4,7 @@
 # 2. Sync repo project dan auto-run project (opsional)
 # 3. Nyalakan SSHD (opsional)
 # 4. Nyalakan OpenCode (opsional, bila binary tersedia) dan awasi restart-nya
-# 5. Jalankan system-server.sh lewat socat dan awasi prosesnya
+# 5. Jalankan supervisor.sh lewat socat dan awasi prosesnya
 set -u
 
 # Perintah custom (mis. `docker run <image> bash`) dijalankan apa adanya.
@@ -36,7 +36,7 @@ fi
 echo "[entrypoint] Sync $SYSTEM_REPO_URL ($SYSTEM_REPO_BRANCH) ..."
 if repo_sync_repository "$SYSTEM_REPO_BRANCH" 0; then
   echo "[entrypoint] Repo sync berhasil di $REPO_SYNC_HEAD"
-  /app/system-server.sh --auto-run-projects
+  /app/supervisor.sh --auto-run-projects
 else
   echo "[entrypoint] PERINGATAN: repo sync gagal: $REPO_SYNC_ERROR" >&2
 fi
@@ -76,7 +76,18 @@ else
 fi
 
 # --- 4) OpenCode (opsional; API tetap jalan bila tidak tersedia) ------------
-OPENCODE_BIN="${OPENCODE_BIN:-$SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode}"
+# Prioritas binary OpenCode:
+# 1) OPENCODE_BIN eksplisit dari env (override manual, mis. binary di volume)
+# 2) binary baked di image (/usr/local/bin/opencode, diunduh saat docker build)
+#    -> setelah publish langsung siap, tanpa unduhan runtime
+# 3) fallback lama: binary di repo hasil sync
+if [ -z "${OPENCODE_BIN:-}" ]; then
+  if [ -x /usr/local/bin/opencode ]; then
+    OPENCODE_BIN=/usr/local/bin/opencode
+  elif [ -n "${SYSTEM_REPO_DIR:-}" ]; then
+    OPENCODE_BIN="$SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode"
+  fi
+fi
 OPENCODE_PID=""
 OPENCODE_WANTED=0
 OPENCODE_PASSWORD="${SERVER_TOKEN:-}"
@@ -94,10 +105,11 @@ if [ -z "$OPENCODE_PASSWORD" ]; then
   fi
 fi
 
-# Binary OpenCode disimpan di project gateway eksternal di repo hasil sync
-# ($SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/), bukan di image. Taruh binary
-# resminya di sana, misal:
-#   curl -fsSL https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz | tar -xz -C "$SYSTEM_REPO_DIR/projects/00-container/gateway/opencode"
+# Binary OpenCode utama sudah baked di image (/usr/local/bin/opencode, diunduh
+# Dockerfile saat build — versi dari build arg OPENCODE_VERSION). Path repo di
+# bawah hanya terpakai bila OPENCODE_BIN di-override eksplisit atau image
+# kustom tanpa binary baked; unduhan runtime di blok fallback hanya berjalan
+# bila binary yang terpilih tidak ada sama sekali.
 start_opencode() {
   mkdir -p /data/opencode
   HOME=/data/opencode \
@@ -122,7 +134,7 @@ start_opencode() {
   return 1
 }
 
-# Pastikan binary OpenCode tersedia (unduh otomatis bila belum ada).
+# Fallback saja: pastikan binary OpenCode tersedia (unduh otomatis hanya bila binary baked/repo tidak ada).
 if [ -n "${SYSTEM_REPO_DIR:-}" ] && [ -f "$SYSTEM_REPO_DIR/projects/00-container/gateway/main.py" ]; then
   if [ ! -x "$OPENCODE_BIN" ]; then
     echo "[entrypoint] binary OpenCode belum ada, mencoba unduh via projects/00-container/gateway/main.py ..."
@@ -136,7 +148,7 @@ if [ ! -x "$OPENCODE_BIN" ]; then
 elif [ -z "$OPENCODE_PASSWORD" ]; then
   echo "[entrypoint] PERINGATAN: password OpenCode tidak tersedia — OpenCode dilewati, API tetap dijalankan" >&2
 else
-  echo "[entrypoint] Menyalakan OpenCode dari repo ($OPENCODE_BIN) di port internal 4096 ..."
+  echo "[entrypoint] Menyalakan OpenCode ($OPENCODE_BIN) di port internal 4096 ..."
   if start_opencode; then
     OPENCODE_WANTED=1
     echo "[entrypoint] OpenCode siap; akses melalui http://localhost:4096/"
@@ -187,16 +199,16 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
       if [ "$head" != "$old" ]; then
         printf '%s' "$head" > "$head_file"
         echo "[auto-sync] repo berubah ($head), menjalankan project baru"
-        /app/system-server.sh --auto-run-projects || true
+        /app/supervisor.sh --auto-run-projects || true
       fi
     done
   ) &
 fi
 
-# --- 6) Jalankan system-server.sh lewat socat di port internal (diawasi) -----
-echo "[entrypoint] Menjalankan system-server.sh via socat di port internal ${SYSTEM_PORT:-8001} (supervisor)"
+# --- 6) Jalankan supervisor.sh lewat socat di port internal (diawasi) ----------
+echo "[entrypoint] Menjalankan supervisor.sh via socat di port internal ${SYSTEM_PORT:-8001} (diawasi)"
 socat "TCP-LISTEN:${SYSTEM_PORT:-8001},bind=127.0.0.1,fork,reuseaddr" \
-    EXEC:/app/system-server.sh &
+    EXEC:/app/supervisor.sh &
 SOCAT_PID=$!
 
 # --- 7) Front-proxy di port publish: /oc -> gateway:5055, lainnya -> system-server internal ---

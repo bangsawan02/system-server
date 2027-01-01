@@ -26,7 +26,9 @@ projects/00-container/
 ## OpenCode SENGAJA Tetap di Luar Podman
 
 Server OpenCode (`opencode serve :4096`) **tidak** dikontainerkan. Ia
-tetap dijalankan native oleh entrypoint dari
+tetap dijalankan native oleh entrypoint — utamanya dari binary baked di
+image system-server (`/usr/local/bin/opencode`, diunduh `Dockerfile` utama
+saat build), dengan fallback path lama
 `projects/00-container/gateway/opencode/opencode` (diunduh `main.py
 --download-opencode` bila belum ada), supaya tidak berpengaruh apa pun
 ke sesi/agent yang dilayaninya. Container gateway hanya meneruskan

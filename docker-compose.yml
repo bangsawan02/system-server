@@ -17,6 +17,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # Binary OpenCode diunduh saat build ke /usr/local/bin/opencode.
+        OPENCODE_VERSION: "${OPENCODE_VERSION:-v2.5.1}"
+        OPENCODE_SHA256: "${OPENCODE_SHA256:-}"
     image: system-server:latest
     container_name: system-server
 
@@ -61,7 +65,7 @@ services:
       # Sinkronisasi otomatis saat container hidup (cek commit baru ke GitHub).
       AUTO_SYNC_ENABLED: "1"
       AUTO_SYNC_INTERVAL: "300"
-      # Path binary OpenCode di project gateway (default: $SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode).
+      # Override path binary OpenCode (default kosong = binary baked di image /usr/local/bin/opencode).
       OPENCODE_BIN: ""
       # Port tambahan yang dibuka di dalam container (misal Xray: 443,8080,1080).
       EXTRA_PORTS: ""

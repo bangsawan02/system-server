@@ -1,9 +1,11 @@
 # Gateway eksternal — OpenCode di rute `/oc`
 
 Project eksternal (di repo hasil sync) yang dijalankan system-server. Binary
-OpenCode-resminya disimpan di folder ini (`opencode/opencode`, sesuai
-arsitektur container) dan dijalankan entrypoint sebagai `opencode serve`
-di port internal 4096. Gateway ini memasangnya di rute `/oc` pada port
+OpenCode utama kini baked di image system-server (`/usr/local/bin/opencode`,
+diunduh `Dockerfile` utama saat build) dan dijalankan entrypoint sebagai
+`opencode serve` di port internal 4096; folder `opencode/opencode` di sini
+hanya fallback lama/override manual (dan tetap dipakai bila gateway
+dijalankan standalone). Gateway ini memasangnya di rute `/oc` pada port
 `5055` (sudah ter-mapping di `docker-compose.yml`), karena binary OpenCode
 hanya melayani UI dari root.
 
@@ -44,5 +46,7 @@ Env: `GATEWAY_HOST` (default `0.0.0.0`), `GATEWAY_PORT` (default `5055`),
 
 Binary di folder `opencode/` ini sengaja dikecualikan dari `git clean` saat
 sync paksa (`force`) di `repo-sync.sh`, dan tidak ikut ter-commit ke git.
-Ganti versi OpenCode cukup menimpa file `opencode/opencode` dengan binary
-resmi arsitektur yang sama.
+Untuk image system-server, ganti versi cukup ubah build arg
+`OPENCODE_VERSION` lalu rebuild. Binary folder ini hanya perlu ditimpa
+manual bila memakai override `OPENCODE_BIN` atau menjalankan gateway
+standalone.

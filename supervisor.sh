@@ -2,7 +2,9 @@
 # ============================================================================
 # System Server — Shell-only HTTP server (satu request per pemakaian)
 # Dipanggil oleh entrypoint lewat socat:
-#   socat TCP-LISTEN:${PORT},fork EXEC:/app/system-server.sh
+#   socat TCP-LISTEN:${PORT},fork EXEC:/app/supervisor.sh
+# Mode lain: --auto-run-projects (entrypoint memanggilnya untuk menjalankan
+# project hasil sync; pengelolaan pid/log project juga lewat handler HTTP di file ini).
 # ============================================================================
 set -uo pipefail
 

@@ -17,7 +17,7 @@ proxy kecil ini duduk di PORT:
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
 user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
 browser tanpa token query. Rute system-server tetap dicek token oleh
-system-server.sh sendiri.
+supervisor.sh sendiri.
 Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
      GATEWAY_PORT (default 5055)
 """

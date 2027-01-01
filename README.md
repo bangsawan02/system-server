@@ -2,10 +2,11 @@
 
 Project terpisah yang menjalankan **system server** ditulis dalam **shell murni**
 (tanpa Python sebagai inti). Dockerfile memasang Python 3, pip, dan Node.js
-sebagai runtime bawaan agar project siap dijalankan. Binary OpenCode **tidak**
-ada di image — ia disimpan di project gateway eksternal (`projects/00-container/gateway/opencode/opencode`
-di dalam repo hasil sync) dan dijalankan entrypoint dari sana; gateway itu pula
-yang memasangnya di rute `/oc` pada port `5055`. Go serta versi
+sebagai runtime bawaan agar project siap dijalankan. Binary OpenCode **diunduh
+saat docker build** ke `/usr/local/bin/opencode` (versi dari build arg
+`OPENCODE_VERSION`, default `v2.5.1`) sehingga setelah publish container
+langsung siap — entrypoint menjalankannya dari sana, dan gateway memasangnya
+di rute `/oc` pada port `5055`. Go serta versi
 Node.js khusus tetap di-unduh & di-instal otomatis saat dibutuhkan, lalu
 di-cache di `/data/toolchains` (volume `/data`).
 
@@ -20,8 +21,8 @@ system-server/
 ├── Dockerfile               # image: bash, git, curl, ssh, Python, dan Node.js bawaan
 ├── docker-compose.yml       # jalan maksimal: privileged, cap ALL, runtime on-demand
 ├── docker-compose.host.yml  # override opsional: network_mode host
-├── entrypoint.sh            # generate token, nyalakan sshd (opsional), lalu system-server.sh via socat
-├── system-server.sh         # KODE SERVER (shell murni, satu proses per koneksi HTTP via socat)
+├── entrypoint.sh            # generate token, nyalakan sshd (opsional), lalu supervisor.sh via socat
+├── supervisor.sh            # KODE SERVER (shell murni, satu proses per koneksi HTTP via socat; mode --auto-run-projects)
 ├── .env.example             # contoh konfigurasi
 ├── .dockerignore
 ├── .gitignore
@@ -61,20 +62,18 @@ Port OpenCode (4096) dan gateway (5055) selalu di-bind ke loopback, begitu juga
 API/SSH secara default (atur lewat `BIND_ADDRESS` di `.env`); gunakan reverse
 proxy untuk akses melalui domain.
 
-Binary OpenCode disimpan di repo yang di-sync system server, bukan di image
-Docker. Taruh binary resminya (sesuai arsitektur container) di:
-
-```
-workspace-data/system-server-repo/projects/00-container/gateway/opencode/opencode
-```
-
-di host, yaitu `/workspace/system-server-repo/projects/00-container/gateway/opencode/opencode`
-di container. Entrypoint menjalankannya dari path itu (`OPENCODE_BIN` di `.env` bisa
-mengoverride); kalau tidak ada, container gagal start dengan pesan jelas.
-Folder `projects/00-container/gateway/` di dalam repo sengaja dikecualikan dari `git clean` saat
-sync paksa (`force`), jadi binary tidak terhapus — tapi ia juga **tidak**
-di-commit ke git (file untracked di clone repo). Konfigurasi dan data OpenCode
-tetap disimpan di `data/opencode` agar tetap ada setelah container dibuat ulang.
+Binary OpenCode diunduh **saat docker build** oleh `Dockerfile` utama ke
+`/usr/local/bin/opencode` (arsitektur mengikuti `TARGETARCH`/`uname -m`,
+versi dari build arg `OPENCODE_VERSION`, default `v2.5.1`; `OPENCODE_SHA256`
+bisa diisi untuk pin sha256 tarball). Jadi setelah publish, container pertama
+jalan langsung bisa menyalakan OpenCode tanpa unduhan runtime dan tanpa
+binary manual di volume. Entrypoint memprioritaskan: `OPENCODE_BIN` eksplisit
+di `.env` → binary baked di image → path lama di repo hasil sync. Path lama
+(`.../projects/00-container/gateway/opencode/opencode`, dikecualikan dari
+`git clean` saat sync paksa dan tidak di-commit) kini hanya fallback/custom
+override; bila ketiganya tidak ada, entrypoint jatuh ke unduhan runtime via
+`gateway/main.py --download-opencode`. Konfigurasi dan data OpenCode tetap
+disimpan di `data/opencode` agar tetap ada setelah container dibuat ulang.
 
 Project gateway eksternal itu (`projects/00-container/gateway/main.py`, stdlib saja) juga
 yang memasang OpenCode di rute **`/oc`** pada port `5055`: ia men-strip prefix
@@ -213,6 +212,9 @@ system-server/
 | `AUTO_SYNC_ENABLED` | `1` | Nyalakan loop sinkronisasi otomatis saat container hidup |
 | `AUTO_SYNC_INTERVAL` | `300` | Interval cek commit baru, dalam detik |
 | `EXTRA_PORTS` | (kosong) | Port tambahan di dalam container, comma-separated (contoh `443,8080,1080`) |
+| `OPENCODE_VERSION` | `v2.5.1` | Versi binary OpenCode yang diunduh **saat docker build** ke `/usr/local/bin/opencode` (ganti = rebuild) |
+| `OPENCODE_SHA256` | (kosong) | Pin sha256 tarball rilis OpenCode (kosong = tanpa verifikasi saat build) |
+| `OPENCODE_BIN` | (kosong) | Override path binary OpenCode (default kosong = binary baked di image) |
 
 ## Troubleshooting
 
