@@ -662,7 +662,12 @@ handle() {
     if [ "$METHOD" = "OPTIONS" ]; then send_response 204 "text/plain" ""; exit 0; fi
     local at; at="$(get_auth_token)"
     if [ "$REQ_PATH" != "/healthz" ] && [ "$REQ_PATH" != "/health" ] && [ "$REQ_PATH" != "/login" ] && [ "$REQ_PATH" != "/logout" ]; then
-        check_auth "$at" || { send_error 401 "token tidak valid / tidak diberikan"; exit 0; }
+        if ! check_auth "$at"; then
+            # Browser yang membuka dashboard tanpa sesi diarahkan ke halaman
+            # login, bukan diberi JSON 401; klien API tetap menerima 401.
+            if [ "$METHOD" = "GET" ] && [ "$REQ_PATH" = "/" ]; then send_redirect "/login"; fi
+            send_error 401 "token tidak valid / tidak diberikan"; exit 0
+        fi
     fi
     if [ "$METHOD" = "POST" ] && [ "$REQ_PATH" != "/files/upload" ] && [ "$REQ_PATH" != "/login" ] && [ -n "$BODY" ]; then
         printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1 || { send_error 400 "body harus JSON object yang valid"; exit 0; }

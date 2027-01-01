@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 
-SYSTEM_REPO_URL="https://github.com/bangsawan02/system-server.git"
-SYSTEM_REPO_BRANCH="main"
-SYSTEM_REPO_DIR="/workspace/system-server-repo"
+SYSTEM_REPO_URL="${SYSTEM_REPO_URL:-https://github.com/bangsawan02/system-server.git}"
+SYSTEM_REPO_BRANCH="${SYSTEM_REPO_BRANCH:-main}"
+SYSTEM_REPO_DIR="${SYSTEM_REPO_DIR:-/workspace/system-server-repo}"
 REPO_SYNC_ERROR=""
 REPO_SYNC_HEAD=""
 
+repo_sync_git_safe() {
+    # Repo sumber lokal (SYSTEM_REPO_URL=file:///...) dari bind mount dimiliki
+    # uid host lain. git mengabaikan safe.directory yang datang dari -c/env,
+    # jadi daftarkan sekali di config global container.
+    if [ "${GIT_SAFE_DIR_DONE:-0}" != "1" ]; then
+        git config --global --add safe.directory '*' >/dev/null 2>&1 || true
+        GIT_SAFE_DIR_DONE=1
+    fi
+    git "$@"
+}
+
 repo_sync_git() {
     if [ -z "${GH_TOKEN:-}" ]; then
-        GIT_TERMINAL_PROMPT=0 git "$@"
+        GIT_TERMINAL_PROMPT=0 repo_sync_git_safe "$@"
         return $?
     fi
 
@@ -23,7 +34,7 @@ case "$1" in
 esac
 EOF
     chmod 700 "$askpass"
-    GH_TOKEN="$GH_TOKEN" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git "$@"
+    GH_TOKEN="$GH_TOKEN" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 repo_sync_git_safe "$@"
     result=$?
     rm -f "$askpass"
     return "$result"

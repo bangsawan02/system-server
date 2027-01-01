@@ -62,7 +62,10 @@ REQ_DROP = {
 }
 RESP_DROP = {"connection", "keep-alive", "transfer-encoding"}
 
-SYSTEM_PATHS = {"/", "/healthz", "/health", "/info", "/tools", "/exec", "/run"}
+SYSTEM_PATHS = {
+    "/", "/healthz", "/health", "/info", "/tools", "/exec", "/run",
+    "/login", "/logout",
+}
 SYSTEM_PREFIXES = ("/files/", "/repo/")
 
 

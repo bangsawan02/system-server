@@ -34,17 +34,17 @@ services:
       - label=disable
 
     ports:
-      - "127.0.0.1:${FRONT_PROXY_PORT:-8000}:${FRONT_PROXY_PORT:-8000}"  # ss-front-proxy (port publish)
-      - "127.0.0.1:2222:22"        # SSH (openssh bawaan)
-      - "127.0.0.1:5055:5055"      # Gateway project (bind aplikasi ke 0.0.0.0:5055)
-      - "127.0.0.1:${PINGY_PORT:-5056}:${PINGY_PORT:-5056}"  # Pingy project/ss-pingy
-      - "127.0.0.1:4096:4096"      # OpenCode v2.5.1 (web UI dan API)
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8000}:${FRONT_PROXY_PORT:-8000}"  # ss-front-proxy (port publish)
+      - "${BIND_ADDRESS:-127.0.0.1}:${SSH_PORT:-2222}:22"        # SSH (openssh bawaan)
+      - "${BIND_ADDRESS:-127.0.0.1}:5055:5055"      # Gateway project (bind aplikasi ke 0.0.0.0:5055)
+      - "${BIND_ADDRESS:-127.0.0.1}:${PINGY_PORT:-5056}:${PINGY_PORT:-5056}"  # Pingy project/ss-pingy
+      - "${BIND_ADDRESS:-127.0.0.1}:4096:4096"      # OpenCode v2.5.1 (web UI dan API)
       # Xray (projects/00-container/xray) sengaja TANPA mapping port di sini: aksesnya lewat
       # docker-compose.host.yml (network_mode: host) — bind 0.0.0.0:443 di dalam
       # container langsung menjadi port 443 host. Lihat projects/00-container/xray/README.md.
 
     environment:
-      SERVER_TOKEN: ""
+      SERVER_TOKEN: "${SERVER_TOKEN:-}"
       ALLOW_NO_AUTH: "0"
       PORT: "8000"
       HOST: "0.0.0.0"
@@ -66,6 +66,10 @@ services:
       # Sinkronisasi otomatis saat container hidup (cek commit baru ke GitHub).
       AUTO_SYNC_ENABLED: "1"
       AUTO_SYNC_INTERVAL: "300"
+      # Sumber repo project yang di-sync (kosong = default GitHub di repo-sync.sh).
+      # Set SYSTEM_REPO_URL=file:///src untuk menjalankan kode dari checkout ini.
+      SYSTEM_REPO_URL: "${SYSTEM_REPO_URL:-}"
+      SYSTEM_REPO_BRANCH: "${SYSTEM_REPO_BRANCH:-}"
       # Override path binary OpenCode (default kosong = binary baked di image /usr/local/bin/opencode).
       OPENCODE_BIN: ""
       # Port tambahan yang dibuka di dalam container (misal Xray: 443,8080,1080).
@@ -93,6 +97,9 @@ services:
     volumes:
       - ./workspace-data:/workspace
       - ./data:/data
+      # Sumber repo lokal (opsional): set SYSTEM_REPO_URL=file:///src untuk
+      # menjalankan kode dari checkout ini, bukan dari GitHub.
+      - ./:/src:ro
       # Socket Docker host (client di dalam container bisa kontrol host Docker):
       # - /var/run/docker.sock:/var/run/docker.sock
       # Akses SELURUH filesystem host (sangat berbahaya, khusus host sendiri):
@@ -113,7 +120,7 @@ services:
     restart: unless-stopped
 
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${FRONT_PROXY_PORT:-8000}/healthz || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
