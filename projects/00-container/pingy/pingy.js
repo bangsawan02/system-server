@@ -431,6 +431,7 @@ pre{white-space:pre-wrap;font-size:12px}
 <form id="f"><input type="text" id="t" placeholder="example.com, https://example.com, host:22" value="example.com" required>
 <button type="submit" id="b">Check now</button></form>
 <div class="card"><h2>Sistem</h2><div id="sysinfo" style="white-space:pre-line;font-size:13px">memuat…</div></div>
+<div class="card"><h2>Cara pakai</h2><p style="font-size:13px;line-height:1.6;margin:0">Isi target lalu <b>Check now</b>: domain/URL (<code>example.com</code>, <code>https://example.com</code>) untuk report lengkap DNS–HTTP–SSL–domain, atau <code>host:port</code> (<code>1.1.1.1:443</code>, <code>myserver:22</code>) untuk cek satu port TCP. Status port: <b>open</b> = handshake sukses, <b>closed</b> = ditolak (RST), <b>filtered</b> = timeout (firewall di salah satu sisi). <a href="./help">Panduan lengkap &amp; API →</a></p></div>
 <div id="out"><p style="color:#64748b">Masukkan target lalu tekan Check now. Contoh port TCP mentah: <code>1.1.1.1:443</code></p></div>
 </main><script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -459,6 +460,45 @@ btn.disabled=false;}
 document.getElementById('f').addEventListener('submit',run);
 fetch((location.pathname.endsWith('/')?location.pathname:location.pathname+'/')+'healthz').then(r=>r.json()).then(j=>{document.getElementById('who').textContent='Checker: '+j.hostname+' · v'+j.version;const el=document.getElementById('sysinfo');if(el){const up=j.uptime||0;const fmt=s=>Math.floor(s/86400)+' hari '+Math.floor(s%86400/3600)+' jam '+Math.floor(s%3600/60)+' menit';el.textContent=['Host: '+j.hostname,'Platform: '+j.platform+'/'+j.arch+' · Node '+j.node+' · Pingy Lite v'+j.version,'Uptime proses: '+fmt(up)+' ('+up+' dtk) · PID '+j.pid,'Mulai: '+(j.startedAt||'-'),'Memori: RSS '+(j.memory?j.memory.rssMB:'-')+' MB · heap terpakai '+(j.memory?j.memory.heapUsedMB:'-')+' MB'].join(String.fromCharCode(10));}}).catch(()=>{});
 </script></body></html>`;
+
+const HELP_PAGE = `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pingy Lite — Cara Pakai</title><style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f6f8;color:#17212b}
+main{max-width:860px;margin:20px auto;padding:0 12px 40px}
+.card{background:#fff;border-radius:10px;padding:18px;margin-top:14px;box-shadow:0 1px 4px #0002}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 8px}
+p,li{font-size:14px;line-height:1.65}code{background:#eef2f7;padding:1px 5px;border-radius:4px;font-size:12px}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #e5e7eb;padding:5px 7px;text-align:left;vertical-align:top}
+a{color:#2563eb}
+</style></head><body><main>
+<h1>Pingy Lite — Cara Pakai</h1>
+<div class="card"><h2>1. Cek lengkap sebuah website</h2>
+<p>Di halaman utama, isi domain atau URL (contoh <code>example.com</code> atau <code>https://example.com/path</code>) lalu tekan <b>Check now</b>. Hasilnya: DNS (A/AAAA/CNAME/NS/MX/TXT/SOA/CAA), perbandingan jawaban tiap nameserver authoritative, TCP ping ke port tujuan, timing HTTP bertahap (DNS → TCP → TLS → TTFB → total), status/redirect/title, nilai sertifikat SSL/TLS, dan info domain/RDAP (registrar, masa berlaku, status lock, DNSSEC).</p></div>
+<div class="card"><h2>2. Cek satu port TCP</h2>
+<p>Tulis <code>host:port</code> — contoh <code>1.1.1.1:443</code>, <code>myserver.example.com:22</code>, <code>203.0.113.10:3306</code>. Pingy membuka koneksi TCP sungguhan ke port itu:</p>
+<table>
+<tr><td><b>open</b></td><td>Handshake selesai — ada service yang mendengarkan dan firewall mengizinkan.</td></tr>
+<tr><td><b>closed</b></td><td>Server menjawab RST (<code>ECONNREFUSED</code>) — host terjangkau, port tidak ada yang listen.</td></tr>
+<tr><td><b>filtered</b></td><td>Timeout — SYN tidak dibalas. Bisa firewall egress di server Pingy ini, firewall server tujuan, atau server tujuan men-drop paket. Bukan berarti service-nya pasti mati.</td></tr>
+<tr><td><b>unreachable / dns-error</b></td><td>Routing/DNS bermasalah dari lokasi ini.</td></tr>
+</table>
+<p>Hasil TCP ping ditampilkan sebagai run per percobaan plus statistik min/avg/p50/p95/max dan loss. Port umum yang bisa langsung dipakai: 22 SSH, 25/587 SMTP, 53 DNS, 80 HTTP, 443 HTTPS, 3306 MySQL, 5432 PostgreSQL, 6379 Redis, 3389 RDP.</p></div>
+<div class="card"><h2>3. Login &amp; keamanan</h2>
+<p>Server web ini dilindungi <b>login gate</b>: buka halaman utama, kamu diarahkan ke <code>/login</code>; masukkan password (token server, <code>PINGY_TOKEN</code>), lalu simpan sesi lewat cookie HttpOnly. Token <b>tidak</b> ditaruh di URL — <code>?token=</code> tidak didukung. Untuk aplikasi/klien API, kirim token lewat header <code>x-pingy-token: &lt;token&gt;</code>. Tombol <b>Logout</b> di halaman utama menghapus sesi. Kartu <b>Sistem</b> di halaman utama menunjukkan host checker, versi, uptime proses, PID, dan memori proses Pingy yang sedang berjalan.</p></div>
+<div class="card"><h2>4. API</h2>
+<table>
+<tr><th>Endpoint</th><th>Keterangan</th></tr>
+<tr><td><code>GET /api/check?target=example.com&amp;port=443&amp;count=4</code></td><td>Report lengkap JSON (DNS, TCP, HTTP, TLS, domain). <code>port</code> opsional, <code>count</code> = jumlah TCP ping (1–10).</td></tr>
+<tr><td><code>GET /api/tcping?host=1.1.1.1&amp;port=443&amp;count=5</code></td><td>TCP ping saja ke satu port.</td></tr>
+<tr><td><code>GET /api/scan?host=1.1.1.1&amp;ports=22,443,8080</code></td><td>Scan beberapa port sekaligus (open/closed/filtered).</td></tr>
+<tr><td><code>GET /healthz</code></td><td>Status proses + info sistem (tanpa login).</td></tr>
+</table>
+<p>Contoh:</p>
+<p><code>curl -H "x-pingy-token: TOKEN" "http://localhost:3000/api/check?target=example.com"</code></p></div>
+<div class="card"><h2>5. Dari terminal (CLI)</h2>
+<p><code>node pingy.js example.com</code> untuk report teks, tambahkan <code>--json</code> untuk output mesin. <code>node pingy.js --scan 1.1.1.1 --ports 22,80,443</code> untuk scan port. <code>node pingy.js example.com --watch --interval 60 --webhook https://hook.example.com/x --log checks.jsonl</code> untuk monitoring berkala dengan alert POST JSON saat status berubah. Exit code: 0 = up/open, 1 = down/filtered, 2 = salah pakai.</p>
+<p><a href="./">← Kembali ke halaman utama</a></p></div>
+</main></body></html>`;
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -490,6 +530,7 @@ button{background:#2563eb;color:#fff;border:0;padding:10px 18px;border-radius:8p
 </style></head><body><main><div class="card"><h1>Pingy Lite — Login</h1>
 ${msg ? `<p class="err">${esc(msg)}</p>` : ''}
 <form method="post" action="./login"><label>Password / PINGY_TOKEN<input type="password" name="password" required autofocus></label><button type="submit">Masuk</button></form>
+<p style="font-size:13px;color:#64748b;margin:12px 0 0">Belum tahu cara pakai? <a href="./help">Lihat panduan</a></p>
 </div></main></body></html>`;
 }
 function readBody(req, limit = 8192) {
@@ -545,6 +586,7 @@ async function serve(opts) {
         return send(res, 200, loginPage(), 'text/html');
       }
       if (u.pathname === '/logout') return redirect(res, './login', sessionCookie(req, '', 0));
+      if (u.pathname === '/help') return send(res, 200, HELP_PAGE, 'text/html');
       if (u.pathname === '/') {
         if (token && !authed(req)) return redirect(res, './login');
         return send(res, 200, PAGE, 'text/html');

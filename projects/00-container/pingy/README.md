@@ -22,8 +22,10 @@ sebagai container Podman `ss-pingy` yang dibangun dan diawasi supervisor
 
 | Endpoint | Keterangan |
 |---|---|
-| `GET /` | Form + report |
-| `GET /healthz` | Status |
+| `GET /` | Form + report (setelah login; ada kartu cara pakai + info sistem bila `PINGY_TOKEN` aktif) |
+| `GET /help` | Panduan cara pakai (publik, tanpa login) |
+| `GET /login` | Login gate (cookie sesi) |
+| `GET /healthz` | Status + info sistem proses |
 | `GET /api/check?target=example.com&port=443&count=4` | Report lengkap JSON |
 | `GET /api/tcping?host=1.1.1.1&port=443&count=5` | TCP ping saja |
 | `GET /api/scan?host=1.1.1.1&ports=22,443,8080` | Scan port |

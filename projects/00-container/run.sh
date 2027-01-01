@@ -346,9 +346,16 @@ ensure_one_project_container() { # dir project
             runargs+=(-e XRAY_DATA_DIR=/data/xray -e TOOLCHAIN_DIR=/data/toolchains \
                       -v /data/xray:/data/xray -v /data/toolchains/xray:/data/toolchains/xray);;
         front-proxy)
-            extras="FRONT_PORT=$port GATEWAY_PORT=${GATEWAY_PORT:-5055} SYSTEM_PORT=${SYSTEM_PORT:-8001} ROUTES_FILE=$STATE_DIR/routes/routes.json"
+            local _xp="${XRAY_PORT:-}"
+            if [ -z "$_xp" ] && [ -f "$REPO_DIR/projects/00-container/xray/project.env" ]; then
+                _xp="$(sed -n 's/^PORT=//p' "$REPO_DIR/projects/00-container/xray/project.env" | head -1 | tr -d '[:space:]')"
+                case "$_xp" in ''|*[!0-9]*) _xp="";; esac
+            fi
+            [ -n "$_xp" ] || _xp=443
+            extras="FRONT_PORT=$port GATEWAY_PORT=${GATEWAY_PORT:-5055} SYSTEM_PORT=${SYSTEM_PORT:-8001} ROUTES_FILE=$STATE_DIR/routes/routes.json XRAY_PORT=$_xp"
             runargs+=(-e FRONT_PORT="$port" -e GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
                       -e SYSTEM_PORT="${SYSTEM_PORT:-8001}" -e ROUTES_FILE="$STATE_DIR/routes/routes.json" \
+                      -e XRAY_PORT="$_xp" \
                       -v "$STATE_DIR/routes:$STATE_DIR/routes:ro");;
     esac
     tokenhash=""; [ -n "$tokenval" ] && tokenhash="$(printf '%s' "$tokenval" | sha256sum | awk '{print $1}')"

@@ -17,6 +17,7 @@ proxy kecil ini duduk di PORT:
                               ditulis supervisor 00-container, prefix
                               di-strip di sini (project baru cukup tambah
                               folder di 00-container, tanpa edit file ini)
+  - /xray, /xray/ (GET)   -> halaman info cara pakai Xray (statis, tanpa secret)
   - path system (/info, /files/*, /repo/*, dst) -> system-server 8001
   - selain itu            -> 404 (bukan route UI; jangan teruskan ke SPA)
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
@@ -45,6 +46,7 @@ PORT = int(os.environ.get("FRONT_PORT") or os.environ.get("PORT") or "8000")
 SYSTEM_PORT = int(os.environ.get("SYSTEM_PORT", "8001"))
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
 PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
+XRAY_PORT = int(os.environ.get("XRAY_PORT", "443"))
 ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes/routes.json")
 
 UPSTREAM_PREFIXES = (
@@ -123,6 +125,46 @@ def _match_project_route(path):
                 rest = "/" + rest
             return port, rest
     return None
+
+
+XRAY_INFO_PAGE = """<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Xray — Cara Pakai</title><style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f6f8;color:#17212b}
+main{max-width:820px;margin:20px auto;padding:0 12px 40px}
+.card{background:#fff;border-radius:10px;padding:18px;margin-top:14px;box-shadow:0 1px 4px #0002}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 8px}
+p,li{font-size:14px;line-height:1.65}code{background:#eef2f7;padding:1px 5px;border-radius:4px;font-size:12px;word-break:break-all}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #e5e7eb;padding:5px 7px;text-align:left;vertical-align:top}
+.warn{background:#fffbeb;border:1px solid #fde68a}
+</style></head><body><main>
+<h1>Xray — Cara Pakai</h1>
+<div class="card warn"><h2>Penting</h2>
+<p>Halaman ini hanya <b>info cara memakai</b>. Koneksi proxy Xray <b>tidak</b> melewati port HTTP publish ini &mdash; aplikasi klien kamu terhubung langsung (TCP) ke port Xray di server ini (default <code>__XRAY_PORT__</code>, VLESS + REALITY + Vision). Demi keamanan, halaman publik ini <b>sengaja tidak menampilkan</b> UUID, public key, short ID, atau link klien aslinya.</p></div>
+<div class="card"><h2>1. Ambil link klien dari server (admin)</h2>
+<p>Di server, link.<code>vless://&hellip;</code> dan semua field klien tertulis di file rahasia <code>/data/xray/client.txt</code> (mode 600). Ambil hanya lewat akses admin, misalnya SSH ke server lalu <code>cat /data/xray/client.txt</code>. Bila di dalamnya host masih berupa placeholder (<code>&lt;SERVER_IP_OR_DOMAIN&gt;</code>), ganti dengan IP publik atau domain server ini.</p></div>
+<div class="card"><h2>2. Import ke aplikasi klien</h2>
+<p>Salin seluruh URI <code>vless://&hellip;</code> dari <code>client.txt</code>, lalu di aplikasi klien (NekoBox, v2rayNG, Streisand, Hiddify, dan sejenisnya) pilih <b>import from clipboard / link</b> dan tempel URI-nya. Aktifkan profil tersebut, lalu uji dengan membuka <code>https://example.com</code>.</p></div>
+<div class="card"><h2>3. Bila mengisi manual</h2>
+<table>
+<tr><td>Protocol</td><td>VLESS</td></tr>
+<tr><td>Address</td><td>IP publik / domain server ini</td></tr>
+<tr><td>Port</td><td><code>__XRAY_PORT__</code> (default 443)</td></tr>
+<tr><td>Encryption</td><td>none</td></tr>
+<tr><td>Flow</td><td><code>xtls-rprx-vision</code></td></tr>
+<tr><td>Transport</td><td>TCP</td></tr>
+<tr><td>Security</td><td>REALITY</td></tr>
+<tr><td>SNI</td><td><code>www.microsoft.com</code> (default; persisnya sesuai <code>client.txt</code>)</td></tr>
+<tr><td>Fingerprint</td><td><code>chrome</code></td></tr>
+<tr><td>Public key (pbk) / Short ID (sid)</td><td>dari <code>/data/xray/client.txt</code> di server</td></tr>
+</table></div>
+<div class="card"><h2>Catatan</h2>
+<ul>
+<li>Jangan bagikan link klien ke siapa pun &mdash; siapa pun yang memegang link itu bisa memakai proxy server ini.</li>
+<li>Membuka halaman ini di browser tidak menjalankan proxy; yang menjalankan adalah aplikasi klien yang terhubung langsung ke port Xray server.</li>
+<li>Ganti port/SNI hanya bersamaan dengan konfigurasi servernya (<code>XRAY_PORT</code> / <code>XRAY_REALITY_SERVER_NAME</code> di project xray), lalu sesuaikan isian kliennya.</li>
+</ul></div>
+</main></body></html>"""
 
 
 # Route dokumen yang dikenal router UI OpenCode (parser di bundle UI):
@@ -397,6 +439,15 @@ class Handler(BaseHTTPRequestHandler):
         _pth = _parsed.path or "/"
         if _pth == "/oc" or _pth.startswith("/oc/"):
             self._redirect_oc(_parsed)
+            return
+        if self.command == "GET" and _pth in ("/xray", "/xray/"):
+            body = XRAY_INFO_PAGE.replace("__XRAY_PORT__", str(XRAY_PORT)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
             return
         _project_route = _match_project_route(_pth)
         if _project_route is not None:
