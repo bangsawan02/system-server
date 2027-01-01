@@ -1,3 +1,0 @@
-# Hanya pingy.js + Containerfile yang dibutuhkan image.
-*.log
-__pycache__/

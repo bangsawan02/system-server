@@ -2,8 +2,11 @@
 # ============================================================================
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
-# Image ramping: hanya utilitas inti server, Python3 dasar, Podman, dan
-# binary OpenCode yang baked. Node.js, pip/venv Python TIDAK baked —
+# Image ramping: hanya utilitas inti server, Python3 dasar, Podman,
+# binary OpenCode native yang baked, dan front-proxy.py (proxy native
+# sementara port publish). Kode proyek Podman lain TIDAK dibawa build —
+# supervisor membangunnya setelah publish menjadi satu image bersama.
+# Node.js, pip/venv Python TIDAK baked —
 # supervisor memasangnya on-demand setelah publish (Node/Go ke cache
 # /data/toolchains, paket apt via ensure_runtime), jadi image kecil.
 # iproute2/nftables tidak dipasang sama sekali: semua container project
@@ -113,8 +116,15 @@ WORKDIR /app
 COPY supervisor.sh /app/supervisor.sh
 COPY entrypoint.sh /entrypoint.sh
 COPY repo-sync.sh /app/repo-sync.sh
-# front-proxy bukan lagi file image: ia project container ss-front-proxy di
-# projects/00-container/front-proxy (repo hasil sync), dijalankan supervisor.
+# Build utama SENGAJA hanya membawa ini + binary OpenCode native di atas:
+# tidak ada kode proyek Podman lain di dalam image. Satu-satunya file
+# proyek yang ikut adalah front-proxy.py sebagai proxy native SEMENTARA
+# port publish (hidup dalam hitungan detik setelah publish); proyek lain
+# (gateway/pingy/xray/dll) di-sync dari repo saat runtime lalu dibangun
+# supervisor 00-container menjadi SATU image bersama di dalam Podman
+# setelah publish — termasuk ss-front-proxy yang kemudian mengambil alih
+# port publish dari proses native sementara ini.
+COPY projects/00-container/front-proxy/front-proxy.py /app/front-proxy.py
 
 RUN chmod +x /entrypoint.sh /app/supervisor.sh /app/repo-sync.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \

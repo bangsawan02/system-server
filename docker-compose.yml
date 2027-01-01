@@ -85,6 +85,9 @@ services:
       ROUTES_FILE: "/data/container-runtime/routes.json"
       # Port publish ss-front-proxy (kosong = ikuti env PORT platform, lalu 8000)
       FRONT_PROXY_PORT: "${FRONT_PROXY_PORT:-}"
+      # Front-proxy native sementara (image utama) melayani port publish langsung
+      # setelah publish; ss-front-proxy (image bersama) mengambil alih setelahnya.
+      ENABLE_FRONT_PROXY_NATIVE: "${ENABLE_FRONT_PROXY_NATIVE:-1}"
       MIN_MEM_MB: "1024"
 
     volumes:

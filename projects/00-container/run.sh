@@ -5,18 +5,30 @@
 # project-project berjalan SEBAGAI CONTAINER di dalam Podman.
 #
 # Pengecualian penting: OpenCode server tetap di LUAR Podman (native,
-# dijalankan entrypoint seperti sebelumnya, binary di
-# projects/00-container/gateway/opencode/opencode) agar tidak berpengaruh
-# apa pun ke sesi/agent yang dilayaninya. Yang masuk Podman adalah:
+# dijalankan entrypoint; binary baked di image utama) agar tidak
+# berpengaruh apa pun ke sesi/agent yang dilayaninya. Yang masuk Podman
+# adalah:
 #   - ss-gateway : proxy /oc (:5055) -> opencode native (127.0.0.1:4096)
 #   - ss-xray    : proxy Xray (:443, host network)
 #   - ss-pingy   : Pingy Lite report website (:5056, host network)
 #   - ss-front-proxy : front-proxy port publish (:8000/PORT, host network)
-# Project container baru cukup tambah subfolder di projects/00-container/
-# berisi Containerfile (+ project.env opsional: PORT=, ROUTE=1, ROUTE_PATH=,
-# ENABLE=0); supervisor menemukannya otomatis pada pemeriksaan berikutnya.
 # Semuanya host-network, jadi "berbicara" ke loopback yang sama persis
 # seperti proses native sebelumnya.
+#
+# SATU image bersama untuk semua proyek: image utama hasil docker build
+# hanya membawa control plane + OpenCode native (+ front-proxy.py sebagai
+# proxy native sementara). Setelah publish, supervisor inilah yang
+# membangun SATU image bersama (Containerfile.shared di folder ini,
+# localhost/ss-projects) dari repo hasil sync — sekali build, bukan satu
+# image per proyek — lalu menjalankan semua container project dari image
+# itu dengan command masing-masing. Port publish selama build dilayani
+# front-proxy native sementara; begitu ss-front-proxy siap jalan,
+# supervisor menghentikan proses native itu (pidfile
+# native-front-proxy.pid) dan container mengambil alih port yang sama.
+# Project container baru cukup tambah subfolder di projects/00-container/
+# berisi kode (+ project.env opsional: PORT=, ROUTE=1, ROUTE_PATH=,
+# ENABLE=0, COMMAND=); supervisor menemukannya otomatis pada pemeriksaan
+# berikutnya dan ikut membangunnya ke image bersama.
 #
 # Transisi aman: bila port native (5055/443) sudah dipakai proses lama,
 # container terkait DILEWATI (log "transisi"). Setelah image di-rebuild
@@ -218,6 +230,11 @@ start_podman() {
 
 # --- 6) Container project: subfolder 00-container (OpenCode tetap native) -----
 RUN_FLAGS=(--network host)
+# Satu image bersama untuk semua container project (dibangun supervisor
+# dari Containerfile.shared setelah publish, bukan dari docker build).
+SHARED_IMG="localhost/ss-projects:latest"
+SHARED_CTX_HASH=""
+PROJECT_CMD=()
 declare -A PROJECT_ROUTES=() PROJECT_PORTS=() DESIRED_CONTAINERS=() SKIP_LOGGED=() APPLIED_SPECS=()
 container_running() {
     [ "$("$PODMANW" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]
@@ -246,8 +263,8 @@ build_image_if_missing() { # tag context containerfile [force]
     log "image $tag siap"
 }
 
-read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_ENABLE/META_NEED_TOKEN
-    META_PORT=""; META_ROUTE=0; META_ROUTE_PATH=""; META_ENABLE=1; META_NEED_TOKEN=0
+read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_ENABLE/META_NEED_TOKEN/META_COMMAND
+    META_PORT=""; META_ROUTE=0; META_ROUTE_PATH=""; META_ENABLE=1; META_NEED_TOKEN=0; META_COMMAND=""
     [ -f "$1/project.env" ] || return 0
     local _k="" _v=""
     while IFS='=' read -r _k _v || [ -n "${_k:-}" ]; do
@@ -262,21 +279,104 @@ read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_E
                 esac;;
             ENABLE) [ "$_v" = "0" ] && META_ENABLE=0;;
             NEED_TOKEN) [ "$_v" = "1" ] && META_NEED_TOKEN=1;;
+            COMMAND) META_COMMAND="$(printf '%s' "$_v" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')";;
         esac
         _k=""; _v=""
     done < "$1/project.env"
 }
 
-project_context_hash() { # dir name; hash file konteks build (tanpa binary besar/.git/opencode)
-    local dir="$1" name="$2"
+# Hash seluruh folder 00-container untuk image bersama: perubahan kode/
+# config proyek mana pun (termasuk Containerfile.shared) mengubah hash
+# ini dan memicu satu kali rebuild image bersama oleh supervisor.
+# Semua pola exclude di-anchor ke $dir: pola bebas seperti '*/opencode/*'
+# akan ikut cocok dengan segmen path induk repo (mis. /tmp/opencode/...)
+# dan mengosongkan hash.
+shared_context_hash() {
+    local dir="$REPO_DIR/projects/00-container"
     find "$dir" -type f \
-        -not -path '*/.git/*' -not -path '*/opencode/*' -not -path '*/__pycache__/*' \
-        -not -name '*.log' -not -name "$name" -size -10M -print0 2>/dev/null \
+        -not -path "$dir/.git/*" \
+        -not -path "$dir/gateway/opencode/*" \
+        -not -path "$dir/__pycache__/*" -not -path "$dir/*/__pycache__/*" \
+        -not -path "$dir/.cache/*" -not -path "$dir/*/.cache/*" \
+        -not -path "$dir/run/*" -not -path "$dir/bin/*" \
+        -not -path "$dir/data/*" -not -path "$dir/*/data/*" \
+        -not -path "$dir/xray/xray" \
+        -not -name '*.log' -not -name '*.pyc' -not -name '*.sock' \
+        -size -10M -print0 2>/dev/null \
     | LC_ALL=C sort -z \
     | while IFS= read -r -d '' _f; do
           printf '%s=' "${_f#$dir/}"
           sha256sum "$_f" 2>/dev/null
       done | sha256sum | awk '{print $1}'
+}
+
+# Command container per proyek di dalam image bersama (path di image:
+# /app/projects/00-container/<nama>/..., cerminan layout repo).
+# Urutan: bawaan yang dikenal persis -> COMMAND= di project.env ->
+# run.sh -> main.py/app.py/entry.py -> *.py pertama -> main.js/app.js/
+# index.js/server.js. Mengisi array global PROJECT_CMD.
+resolve_project_command() { # dir name port
+    local dir="$1" name="$2" port="$3" f
+    PROJECT_CMD=()
+    case "$name" in
+        front-proxy) PROJECT_CMD=(python3 "/app/projects/00-container/front-proxy/front-proxy.py"); return 0;;
+        gateway)     PROJECT_CMD=(python3 "/app/projects/00-container/gateway/main.py"); return 0;;
+        pingy)       PROJECT_CMD=(node "/app/projects/00-container/pingy/pingy.js" --serve --listen "0.0.0.0:$port"); return 0;;
+        xray)        PROJECT_CMD=(sh "/app/projects/00-container/xray/run.sh"); return 0;;
+    esac
+    if [ -n "${META_COMMAND:-}" ]; then
+        # Kata-pecahan sederhana (tanpa quoting); project.env berasal dari
+        # repo sendiri yang di-deploy supervisor ini.
+        # shellcheck disable=SC2206
+        PROJECT_CMD=($META_COMMAND)
+        [ "${#PROJECT_CMD[@]}" -gt 0 ] && return 0
+        return 1
+    fi
+    if [ -f "$dir/run.sh" ]; then PROJECT_CMD=(sh "/app/projects/00-container/$name/run.sh"); return 0; fi
+    for f in main.py app.py entry.py; do
+        [ -f "$dir/$f" ] && { PROJECT_CMD=(python3 "/app/projects/00-container/$name/$f"); return 0; }
+    done
+    for f in "$dir"/*.py; do
+        [ -f "$f" ] && { PROJECT_CMD=(python3 "/app/projects/00-container/$name/$(basename "$f")"); return 0; }
+    done
+    for f in main.js app.js index.js server.js; do
+        [ -f "$dir/$f" ] && { PROJECT_CMD=(node "/app/projects/00-container/$name/$f"); return 0; }
+    done
+    log "project $name: tidak ada command yang bisa diturunkan (tambah COMMAND= di project.env)"
+    return 1
+}
+
+# Hentikan front-proxy native sementara (dijalankan entrypoint dari image
+# utama) supaya ss-front-proxy container bisa mengambil alih port publish.
+# Hanya proses yang cmdline-nya cocok front-proxy.py yang disentuh.
+stop_native_front_proxy() {
+    local pf="$STATE_DIR/native-front-proxy.pid" pid="" i=0
+    [ -f "$pf" ] || return 0
+    pid="$(awk 'NR==1{print $1}' "$pf" 2>/dev/null)"
+    case "$pid" in ''|*[!0-9]*) rm -f "$pf" 2>/dev/null || true; return 0;; esac
+    if kill -0 "$pid" 2>/dev/null && grep -aq "front-proxy.py" "/proc/$pid/cmdline" 2>/dev/null; then
+        log "menghentikan front-proxy native sementara (pid $pid) — diambil alih ss-front-proxy"
+        kill "$pid" 2>/dev/null || true
+        while [ $i -lt 10 ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i+1)); done
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$pf" 2>/dev/null || true
+}
+
+# Bangun image bersama sekali bila hash konteks berubah. Urutan di
+# build_image_if_missing: throttle per-image + guardrail memori; hash
+# hanya dicatat setelah build berhasil, jadi build gagal = container
+# lama (dan front-proxy native) tetap melayani.
+build_shared_image() {
+    local cf="$REPO_DIR/projects/00-container/Containerfile.shared" stored_hash=""
+    [ -f "$cf" ] || { log "Containerfile.shared tidak ada — image bersama tidak dibangun"; return 1; }
+    stored_hash="$(cat "$STATE_DIR/shared-image.hash" 2>/dev/null)"
+    if [ "$stored_hash" = "$SHARED_CTX_HASH" ] && "$PODMANW" image exists "$SHARED_IMG" 2>/dev/null; then
+        return 0
+    fi
+    build_image_if_missing "$SHARED_IMG" "$REPO_DIR/projects/00-container" "$cf" 1 || return 1
+    printf '%s\n' "$SHARED_CTX_HASH" > "$STATE_DIR/shared-image.hash" 2>/dev/null || true
+    log "image bersama $SHARED_IMG siap (konteks ${SHARED_CTX_HASH})"
 }
 
 is_reserved_route() { # path; 0 bila path terlarang untuk route project
@@ -294,8 +394,8 @@ register_route() { # route_path port
     PROJECT_ROUTES["$rp"]="$pt"
 }
 
-ensure_one_project_container() { # dir project
-    local dir="$1" name cname img port upper portenv envport tokenenv tokenval tokenhash route_path specfile spec stored ctxhash extras running route_eligible=0
+ensure_one_project_container() { # dir shared_ok
+    local dir="$1" shared_ok="${2:-0}" name cname img port upper portenv envport tokenenv tokenval tokenhash route_path specfile spec stored ctxhash extras running route_eligible=0
     name="$(basename "$dir")"
     case "$name" in
         ''|*[!a-z0-9_-]*) log "nama project tidak valid, dilewati: $name"; return 0;;
@@ -337,7 +437,7 @@ ensure_one_project_container() { # dir project
             fi
         fi
     fi
-    cname="ss-${name}"; img="localhost/ss-${name}:latest"
+    cname="ss-${name}"; img="$SHARED_IMG"
     [ -x "$PODMANW" ] || return 0
     # Token hanya untuk project yang memang butuh (pingy bawaan, atau NEED_TOKEN=1):
     # jangan sebar SERVER_TOKEN ke semua container project.
@@ -351,7 +451,7 @@ ensure_one_project_container() { # dir project
     fi
     extras=""
     case "$name" in
-        gateway) extras="OPENCODE_UPSTREAM=http://127.0.0.1:4096"; runargs+=(-e OPENCODE_UPSTREAM=http://127.0.0.1:4096);;
+        gateway) extras="OPENCODE_UPSTREAM=http://127.0.0.1:4096 GATEWAY_SKIP_OPENCODE_DOWNLOAD=1"; runargs+=(-e OPENCODE_UPSTREAM=http://127.0.0.1:4096 -e GATEWAY_SKIP_OPENCODE_DOWNLOAD=1);;
         xray)
             mkdir -p /data/xray /data/toolchains/xray 2>/dev/null || true
             extras="XRAY_DATA_DIR=/data/xray TOOLCHAIN_DIR=/data/toolchains"
@@ -371,8 +471,12 @@ ensure_one_project_container() { # dir project
                       -v "$STATE_DIR/routes:$STATE_DIR/routes:ro");;
     esac
     tokenhash=""; [ -n "$tokenval" ] && tokenhash="$(printf '%s' "$tokenval" | sha256sum | awk '{print $1}')"
-    ctxhash="$(project_context_hash "$dir" "$name")"
-    spec="$(printf '%s|%s|%s|%s|%s' "$name" "$port" "$tokenhash" "$ctxhash" "$extras" | sha256sum | awk '{print $1}')"
+    # Command di image bersama; perubahan command ikut mengubah spec.
+    resolve_project_command "$dir" "$name" "$port" || return 1
+    # Konteks image bersama (seluruh 00-container), bukan per-proyek:
+    # satu rebuild image bersama = semua container di-recreate.
+    ctxhash="$SHARED_CTX_HASH"
+    spec="$(printf '%s|%s|%s|%s|%s|%s' "$name" "$port" "$tokenhash" "$ctxhash" "$extras" "${PROJECT_CMD[*]}" | sha256sum | awk '{print $1}')"
     specfile="$STATE_DIR/project-${name}.spec"
     stored="${APPLIED_SPECS[$name]:-}"
     if [ -z "$stored" ] && [ -f "$specfile" ]; then stored="$(cat "$specfile" 2>/dev/null)"; fi
@@ -381,12 +485,13 @@ ensure_one_project_container() { # dir project
         [ "$route_eligible" = "1" ] && register_route "$route_path" "$port"
         return 0
     fi
-    [ -f "$dir/Containerfile" ] || { log "Containerfile $name tidak ada di $dir"; return 1; }
-    # Build DULU sebelum menyentuh container lama: bila build gagal/ditunda
-    # throttle, container yang sedang berjalan tetap melayani.
-    local force=0; [ "$stored" != "$spec" ] && force=1
-    if ! build_image_if_missing "$img" "$dir" "$dir/Containerfile" "$force"; then
-        log "build $name gagal/ditunda — container lama (bila ada) tetap berjalan"
+    # Image bersama dibangun supervisor SEKALI di ensure_project_containers
+    # sebelum loop proyek (bukan per-proyek di sini). Bila belum siap
+    # (build pertama/gagal/throttle), container lama dari image sebelumnya
+    # tetap melayani — dan untuk front-proxy, proses native sementara dari
+    # image utama tetap melayani port publish.
+    if [ "$shared_ok" != "1" ]; then
+        if [ "$route_eligible" = "1" ] && container_running "$cname"; then register_route "$route_path" "$port"; fi
         return 1
     fi
     if [ "$running" = "1" ] && [ -n "$stored" ]; then
@@ -395,6 +500,9 @@ ensure_one_project_container() { # dir project
     if container_exists "$cname"; then
         "$PODMANW" rm -f "$cname" >/dev/null 2>&1 || true
     fi
+    # ss-front-proxy mengambil alih port publish dari front-proxy native
+    # sementara (pidfile entrypoint): hentikan dulu, baru cek port bebas.
+    if [ "$name" = "front-proxy" ]; then stop_native_front_proxy; fi
     if port_listening "$port"; then
         if [ "${SKIP_LOGGED[$name]:-0}" != "1" ]; then
             log "container $name dilewati: port $port sudah dipakai proses native (transisi)"
@@ -404,9 +512,9 @@ ensure_one_project_container() { # dir project
         return 0
     fi
     SKIP_LOGGED["$name"]=0
-    log "menjalankan container $name (port $port)"
+    log "menjalankan container $name (port $port) dari image bersama"
     "$PODMANW" run -d --name "$cname" "${runargs[@]}" \
-        "$img" >>"$STATE_DIR/container.log" 2>&1 \
+        "$img" "${PROJECT_CMD[@]}" >>"$STATE_DIR/container.log" 2>&1 \
         || { log "gagal menjalankan $cname, lihat $STATE_DIR/container.log"; return 1; }
     APPLIED_SPECS["$name"]="$spec"
     printf '%s\n' "$spec" > "$specfile" 2>/dev/null || log "peringatan: gagal menulis spec $name ke $specfile (spec diingat di memori proses ini)"
@@ -431,16 +539,27 @@ write_routes_file() { # routes.json dibaca front-proxy; ditulis hanya bila berub
 ensure_project_containers() {
     [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
     PROJECT_ROUTES=(); PROJECT_PORTS=(); DESIRED_CONTAINERS=()
-    local d existing proj _bn
+    local d existing proj _bn shared_ok=1
+    # Satu image bersama untuk semua proyek: bangun sekali di sini
+    # (hanya bila hash konteks berubah), bukan satu build per proyek.
+    # Selama build pertama, port publish tetap dilayani front-proxy
+    # native sementara dari image utama.
+    SHARED_CTX_HASH="$(shared_context_hash)"
+    if [ -x "$PODMANW" ]; then
+        build_shared_image || shared_ok=0
+    else
+        shared_ok=0
+    fi
     for d in "$REPO_DIR/projects/00-container"/*/; do
         [ -d "$d" ] || continue
-        # Folder yang ada (walau Containerfile-nya sesaat hilang di tengah
-        # sync) dianggap masih diinginkan agar containernya tidak dihapus
+        # Folder yang ada (walau kodenya sesaat hilang di tengah sync)
+        # dianggap masih diinginkan agar containernya tidak dihapus
         # rekonsiliasi; disable eksplisit dicabut lagi di ensure_one.
+        # Penanda proyek sekarang foldernya saja (+ project.env opsional):
+        # command diturunkan di ensure_one, bukan Containerfile per proyek.
         _bn="$(basename "$d")"
         case "$_bn" in ''|*[!a-z0-9_-]*) ;; *) DESIRED_CONTAINERS["$_bn"]=1;; esac
-        [ -f "$d/Containerfile" ] || continue
-        ensure_one_project_container "${d%/}" || true
+        ensure_one_project_container "${d%/}" "$shared_ok" || true
     done
     # Rekonsiliasi: container ss-* yang projectnya sudah tidak diinginkan
     # (dihapus dari repo, ENABLE=0, atau toggle dimatikan) dihentikan+di rm,

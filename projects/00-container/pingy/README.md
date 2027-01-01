@@ -11,7 +11,7 @@ sebagai container Podman `ss-pingy` yang dibangun dan diawasi supervisor
 
 | Hal | Nilai |
 |---|---|
-| Image | `localhost/ss-pingy:latest` dari `pingy/Containerfile` (`node:22-alpine` + `pingy.js`) |
+| Image | `localhost/ss-projects:latest` (image bersama 00-container, `Containerfile.shared`: alpine + nodejs; `pingy.js` di-COPY dari folder ini) |
 | Port | `5056` (env `PINGY_PORT`), network host |
 | Akses langsung | `http://localhost:5056/` di host (mode bridge: mapping loopback di `docker-compose.yml`) |
 | Akses publish satu port | `http://<host>:8000/pingy/` lewat `front-proxy.py` (prefix di-strip) |

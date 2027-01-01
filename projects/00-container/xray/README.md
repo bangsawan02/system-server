@@ -97,8 +97,10 @@ Docker adalah aksi host saat container dibuat. Jadi:
 Catatan: supervisor 00-container memeriksa container tiap 5 detik —
 container `ss-xray` yang mati/exited dinyalakan lagi otomatis, dan
 perubahan kode/config di folder ini terdeteksi dari hash spec+konteks
-build sehingga container di-recreate dan image di-rebuild setelah sync
-(tanpa republish image utama).
+image bersama sehingga container di-recreate dan image bersama
+(`Containerfile.shared`) di-rebuild setelah sync (tanpa republish image
+utama). Image-nya satu untuk semua proyek 00-container
+(`localhost/ss-projects`), command xray-nya `sh …/xray/run.sh`.
 
 ## Akses dari host — mode host network
 

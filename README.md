@@ -104,9 +104,13 @@ sengaja tidak dipasang (semua container project host-network, tidak ada
 jalur boot yang membutuhkannya — memasangnya tiap cold start adalah
 penyebab publish terasa sampai 4 menit). Build ulang Docker memakai
 cache-mount BuildKit (arsip apt + tarball OpenCode) agar unduhan tidak
-diulang selama cache builder masih ada; Containerfile project
-00-container memakai base alpine (`python:3.12-alpine`) tanpa layer
-`apt-get`, jadi build runtime di Podman hanya pull + COPY.
+diulang selama cache builder masih ada. Build utama hanya membawa
+OpenCode native (+ `front-proxy.py` sebagai proxy native sementara port
+publish); proyek Podman tidak di-build saat docker build — setelah
+publish, supervisor 00-container membangun **satu** image bersama
+(`projects/00-container/Containerfile.shared`, base alpine) dari repo
+hasil sync dan menjalankan semua proyek darinya, dengan ss-front-proxy
+mengambil alih port publish dari proses native sementara.
 Service Podman dihidupkan
 project `projects/00-container` (socket Unix lokal saja); Docker daemon
 tidak dipasang karena tidak bisa jalan normal di kernel gVisor. Compiler, Go, serta toolchain
