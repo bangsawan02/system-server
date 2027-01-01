@@ -1,0 +1,2 @@
+# Log runtime bila pingy.js dijalankan langsung (mode --watch --log)
+*.log

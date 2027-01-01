@@ -16,10 +16,16 @@ projects/00-container/
 │   ├── .containerignore   # binary OpenCode tidak ikut context build
 │   ├── .gitignore
 │   └── opencode/opencode  # binary OpenCode (tidak di-commit, tidak dikontainerkan)
-└── xray/                  # -> container ss-xray (VLESS+REALITY :443)
-    ├── run.sh             #   entrypoint container (logika lama, utuh)
+├── xray/                  # -> container ss-xray (VLESS+REALITY :443)
+│   ├── run.sh             #   entrypoint container (logika lama, utuh)
+│   ├── Containerfile
+│   ├── config.example.json
+│   └── .gitignore
+└── pingy/                 # -> container ss-pingy (Pingy Lite report :5056)
+    ├── pingy.js           #   server satu file, tanpa dependensi npm
     ├── Containerfile
-    ├── config.example.json
+    ├── README.md
+    ├── .containerignore
     └── .gitignore
 ```
 
@@ -41,12 +47,13 @@ proxy native sebelumnya.
 |---|---|---|---|
 | `ss-gateway` | `localhost/ss-gateway` dari `gateway/Containerfile` (`python:3-slim` + `main.py`) | 5055 (host) | — |
 | `ss-xray` | `localhost/ss-xray` dari `xray/Containerfile` (`python:3-slim` + `run.sh`) | 443 (host) | `/data/xray`, `/data/toolchains/xray` |
+| `ss-pingy` | `localhost/ss-pingy` dari `pingy/Containerfile` (`node:22-alpine` + `pingy.js`) | 5056 (host) | — |
 
-Keduanya `--network host` (+ `--cgroups=disabled` hanya bila terdeteksi
+Semuanya `--network host` (+ `--cgroups=disabled` hanya bila terdeteksi
 gVisor), jadi port & alamat yang terlihat dari luar identik dengan
 proses native sebelumnya. Supervisor memeriksa container tiap 5 detik:
 yang belum jalan dinyalakan lagi (image di-build hanya bila belum ada).
-Log container: `podmanw logs ss-gateway|ss-xray` (helper di
+Log container: `podmanw logs ss-gateway|ss-xray|ss-pingy` (helper di
 `/data/container-runtime/bin/podmanw`). Berhenti permanen:
 `/repo/stop projects/00-container` menghentikan supervisor **beserta**
 container-containernya; atau set `ENABLE_PROJECT_CONTAINERS=0`.
@@ -88,7 +95,10 @@ eksperimen dan Docker tidak dipasang di image.
 | Env | Default | Fungsi |
 |---|---|---|
 | `ENABLE_PODMAN` | `1` | podman service (API socket lokal) |
-| `ENABLE_PROJECT_CONTAINERS` | `1` | container `ss-gateway`/`ss-xray` |
+| `ENABLE_PROJECT_CONTAINERS` | `1` | container `ss-gateway`/`ss-xray`/`ss-pingy` |
+| `ENABLE_PINGY` | `1` | container `ss-pingy` |
+| `PINGY_PORT` | `5056` | port `ss-pingy` |
+| `PINGY_TOKEN` | (kosong) | token API `ss-pingy` (kosong = teruskan `SERVER_TOKEN`) |
 | `ENABLE_DOCKERD` | `0` | dockerd eksperimen “paksa naik” |
 | `PODMAN_STORAGE_DIR` | `/data/containers/storage` | storage podman |
 | `DOCKER_STORAGE_DIR` | `/data/docker` | data-root dockerd eksperimen |

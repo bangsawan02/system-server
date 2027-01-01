@@ -37,6 +37,7 @@ services:
       - "127.0.0.1:8000:8000"      # HTTP API system server
       - "127.0.0.1:2222:22"        # SSH (openssh bawaan)
       - "127.0.0.1:5055:5055"      # Gateway project (bind aplikasi ke 0.0.0.0:5055)
+      - "127.0.0.1:5056:5056"      # Pingy project/ss-pingy (bind aplikasi ke 0.0.0.0:5056)
       - "127.0.0.1:4096:4096"      # OpenCode v2.5.1 (web UI dan API)
       # Xray (projects/00-container/xray) sengaja TANPA mapping port di sini: aksesnya lewat
       # docker-compose.host.yml (network_mode: host) — bind 0.0.0.0:443 di dalam
@@ -77,6 +78,10 @@ services:
       ENABLE_PODMAN: "1"
       # Container project (ss-gateway/ss-xray) di dalam Podman; OpenCode tetap native.
       ENABLE_PROJECT_CONTAINERS: "1"
+      # Pingy Lite sebagai container ss-pingy di 00-container (port host-network).
+      ENABLE_PINGY: "${ENABLE_PINGY:-1}"
+      PINGY_PORT: "${PINGY_PORT:-5056}"
+      PINGY_TOKEN: "${PINGY_TOKEN:-}"
       MIN_MEM_MB: "1024"
 
     volumes:

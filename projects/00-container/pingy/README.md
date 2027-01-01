@@ -1,0 +1,39 @@
+# Pingy Lite — container `ss-pingy` di 00-container
+
+Report website ala pingy.io dari **satu lokasi** (host ini): DNS +
+perbandingan authoritative, TCP ping/port check (open/closed/filtered),
+timing HTTP (DNS → TCP → TLS → TTFB), SSL/TLS, domain/RDAP — plus mode
+monitor `--watch` + webhook bila dijalankan manual di luar container.
+
+Satu file `pingy.js`, tanpa dependensi npm. Di system-server ia berjalan
+sebagai container Podman `ss-pingy` yang dibangun dan diawasi supervisor
+(`projects/00-container/run.sh`), mengikuti pola `ss-gateway`/`ss-xray`.
+
+| Hal | Nilai |
+|---|---|
+| Image | `localhost/ss-pingy:latest` dari `pingy/Containerfile` (`node:22-alpine` + `pingy.js`) |
+| Port | `5056` (env `PINGY_PORT`), network host |
+| Akses langsung | `http://localhost:5056/` di host (mode bridge: mapping loopback di `docker-compose.yml`) |
+| Akses publish satu port | `http://<host>:8000/pingy/` lewat `front-proxy.py` (prefix di-strip) |
+| Token | `PINGY_TOKEN` untuk `/api/*` — supervisor meneruskan `SERVER_TOKEN` bila `PINGY_TOKEN` kosong. Di UI web tambahkan `?token=<token>` di URL; via API kirim header `x-pingy-token` |
+| Matikan | `ENABLE_PINGY=0` (dan `ENABLE_PROJECT_CONTAINERS=0` mematikan semua container project) |
+
+## API
+
+| Endpoint | Keterangan |
+|---|---|
+| `GET /` | Form + report |
+| `GET /healthz` | Status |
+| `GET /api/check?target=example.com&port=443&count=4` | Report lengkap JSON |
+| `GET /api/tcping?host=1.1.1.1&port=443&count=5` | TCP ping saja |
+| `GET /api/scan?host=1.1.1.1&ports=22,443,8080` | Scan port |
+
+## Catatan
+
+- Stateless: tidak perlu volume. Log container dibaca lewat supervisor
+  (`podmanw logs ss-pingy`).
+- Karena network host, hasil TCP check adalah kondisi egress host ini —
+  port yang di-drop firewall host akan tampil `filtered` (timeout),
+  bukan `closed`.
+- Di luar container, `pingy.js` yang sama bisa dijalankan langsung:
+  `node pingy.js example.com`, `--scan`, atau `--watch` (lihat `--help`).

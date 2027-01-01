@@ -12,14 +12,17 @@ proxy kecil ini duduk di PORT:
   - route UI dikenal (/automations, /settings, /connect, /components,
     /new-session, /server/<server>/session/<id>) -> gateway (selalu,
     tak tergantung cookie; "/" tetap diputuskan cookie)
+  - /pingy, /pingy/*      -> ss-pingy 127.0.0.1:5056 (prefix /pingy di-strip
+                              di sini; UI pingy memakai path relatif)
   - path system (/info, /files/*, /repo/*, dst) -> system-server 8001
   - selain itu            -> 404 (bukan route UI; jangan teruskan ke SPA)
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
 user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
 browser tanpa token query. Rute system-server tetap dicek token oleh
-supervisor.sh sendiri.
+supervisor.sh sendiri; /api/* milik pingy dicek token oleh pingy sendiri
+(PINGY_TOKEN).
 Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
-     GATEWAY_PORT (default 5055)
+     GATEWAY_PORT (default 5055), PINGY_PORT (default 5056)
 """
 
 import gzip
@@ -35,6 +38,7 @@ HOST = os.environ.get("FRONT_HOST", "0.0.0.0")
 PORT = int(os.environ.get("FRONT_PORT") or os.environ.get("PORT") or "8000")
 SYSTEM_PORT = int(os.environ.get("SYSTEM_PORT", "8001"))
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
+PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
 
 UPSTREAM_PREFIXES = (
     "/_assets/", "/icons/", "/api/", "/api", "/event", "/global", "/pty",
@@ -329,7 +333,14 @@ class Handler(BaseHTTPRequestHandler):
         if _pth == "/oc" or _pth.startswith("/oc/"):
             self._redirect_oc(_parsed)
             return
-        if _gateway_path(self.path, self.headers):
+        if _pth == "/pingy" or _pth.startswith("/pingy/"):
+            # ss-pingy hanya melayani dari root; strip prefix /pingy di sini.
+            _rest = _pth[len("/pingy"):]
+            if not _rest.startswith("/"):
+                _rest = "/" + _rest
+            self.path = _rest + (("?" + _parsed.query) if _parsed.query else "")
+            self._proxy(PINGY_PORT)
+        elif _gateway_path(self.path, self.headers):
             parsed = urlsplit(self.path)
             pth = parsed.path or "/"
             if not (pth == "/oc" or pth.startswith("/oc/")):

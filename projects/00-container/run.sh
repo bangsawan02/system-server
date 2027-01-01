@@ -10,7 +10,8 @@
 # apa pun ke sesi/agent yang dilayaninya. Yang masuk Podman adalah:
 #   - ss-gateway : proxy /oc (:5055) -> opencode native (127.0.0.1:4096)
 #   - ss-xray    : proxy Xray (:443, host network)
-# Keduanya host-network, jadi "berbicara" ke loopback yang sama persis
+#   - ss-pingy   : Pingy Lite report website (:5056, host network)
+# Semuanya host-network, jadi "berbicara" ke loopback yang sama persis
 # seperti proses native sebelumnya.
 #
 # Transisi aman: bila port native (5055/443) sudah dipakai proses lama,
@@ -30,7 +31,10 @@
 #
 # Env override:
 #   ENABLE_PODMAN=1             podman service (default 1)
-#   ENABLE_PROJECT_CONTAINERS=1 jalankan ss-gateway/ss-xray (default 1)
+#   ENABLE_PROJECT_CONTAINERS=1 jalankan ss-gateway/ss-xray/ss-pingy (default 1)
+#   ENABLE_PINGY=1              jalankan ss-pingy (default 1)
+#   PINGY_PORT=5056             port ss-pingy (default 5056)
+#   PINGY_TOKEN                 token API ss-pingy (default: teruskan SERVER_TOKEN)
 #   ENABLE_DOCKERD=0            dockerd eksperimen (default 0)
 #   DOCKER_STORAGE_DIR          data-root dockerd (default /data/docker)
 #   PODMAN_STORAGE_DIR          storage podman (default /data/containers/storage)
@@ -45,6 +49,7 @@ BUNDLE_DIR="$TOOLCHAIN_DIR/container-runtime"
 REPO_DIR="${SYSTEM_REPO_DIR:-/workspace/system-server-repo}"
 GW_DIR="$REPO_DIR/projects/00-container/gateway"
 XR_DIR="$REPO_DIR/projects/00-container/xray"
+PG_DIR="$REPO_DIR/projects/00-container/pingy"
 DOCKER_DATA="${DOCKER_STORAGE_DIR:-/data/docker}"
 PODMAN_ROOT_DIR="${PODMAN_STORAGE_DIR:-/data/containers/storage}"
 PODMAN_RUNROOT="/run/podman-run"
@@ -54,6 +59,8 @@ PODMANW="$STATE_DIR/bin/podmanw"
 ENABLE_DOCKERD="${ENABLE_DOCKERD:-0}"
 ENABLE_PODMAN="${ENABLE_PODMAN:-1}"
 ENABLE_PROJECT_CONTAINERS="${ENABLE_PROJECT_CONTAINERS:-1}"
+ENABLE_PINGY="${ENABLE_PINGY:-1}"
+PINGY_PORT="${PINGY_PORT:-5056}"
 MIN_MEM_MB="${MIN_MEM_MB:-1024}"
 
 mkdir -p "$STATE_DIR/bin" "$STATE_DIR/run" "$BUNDLE_DIR" 2>/dev/null || true
@@ -199,9 +206,9 @@ start_podman() {
     return 1
 }
 
-# --- 6) Container project: gateway + xray (OpenCode tetap native) -------------
+# --- 6) Container project: gateway + xray + pingy (OpenCode tetap native) -----
 RUN_FLAGS=(--network host)
-GW_SKIP_LOGGED=0; XR_SKIP_LOGGED=0
+GW_SKIP_LOGGED=0; XR_SKIP_LOGGED=0; PG_SKIP_LOGGED=0
 container_running() {
     [ "$("$PODMANW" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]
 }
@@ -271,15 +278,40 @@ ensure_xray_container() {
     log "container $name berjalan"
 }
 
+ensure_pingy_container() {
+    local name="ss-pingy" img="localhost/ss-pingy:latest" port="${PINGY_PORT:-5056}"
+    [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
+    [ "$ENABLE_PINGY" = "1" ] || return 0
+    [ -x "$PODMANW" ] || return 0
+    container_running "$name" && return 0
+    if port_listening "$port"; then
+        if [ "$PG_SKIP_LOGGED" != "1" ]; then
+            log "container pingy dilewati: port $port sudah dipakai proses native (transisi)"
+            PG_SKIP_LOGGED=1
+        fi
+        return 0
+    fi
+    PG_SKIP_LOGGED=0
+    [ -f "$PG_DIR/Containerfile" ] || { log "Containerfile pingy tidak ada di $PG_DIR"; return 1; }
+    build_image_if_missing "$img" "$PG_DIR" "$PG_DIR/Containerfile" || return 1
+    log "menjalankan container pingy (report website, port $port)"
+    "$PODMANW" run -d --name "$name" "${RUN_FLAGS[@]}" \
+        -e PINGY_PORT="$port" -e PINGY_TOKEN="${PINGY_TOKEN:-${SERVER_TOKEN:-}}" \
+        "$img" >>"$STATE_DIR/container.log" 2>&1 \
+        || { log "gagal menjalankan $name, lihat $STATE_DIR/container.log"; return 1; }
+    log "container $name berjalan"
+}
+
 ensure_project_containers() {
     [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
     ensure_gateway_container || true
     ensure_xray_container || true
+    ensure_pingy_container || true
 }
 
 stop_children() {
     if [ -x "$PODMANW" ]; then
-        "$PODMANW" rm -f ss-gateway ss-xray >/dev/null 2>&1 || true
+        "$PODMANW" rm -f ss-gateway ss-xray ss-pingy >/dev/null 2>&1 || true
     fi
     [ -n "$DOCKER_PID" ] && kill "$DOCKER_PID" 2>/dev/null || true
     [ -n "$PODMAN_PID" ] && kill "$PODMAN_PID" 2>/dev/null || true

@@ -1,0 +1,11 @@
+# Pingy Lite sebagai container di dalam Podman (ss-pingy).
+# Satu file pingy.js, tanpa dependensi npm: hanya butuh Node.js runtime.
+# Network host (dari supervisor) membuat pengecekan TCP/DNS/HTTP keluar
+# benar-benar berasal dari lokasi host ini.
+FROM node:22-alpine
+
+COPY pingy.js /app/pingy.js
+
+USER node
+EXPOSE 5056
+CMD node /app/pingy.js --serve --listen 0.0.0.0:${PINGY_PORT:-5056}
