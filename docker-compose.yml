@@ -79,7 +79,7 @@ services:
       EXTRA_PORTS: ""
       # Project 00-container: process manager native Node.js/npm (tanpa Podman/image).
       ENABLE_PROJECTS: "${ENABLE_PROJECTS:-1}"
-      # Pingy Lite (projects/00-container/pingy).
+      # Node SSH Pinggy (projects/00-container/pingy).
       ENABLE_PINGY: "${ENABLE_PINGY:-1}"
       PINGY_PORT: "${PINGY_PORT:-5056}"
       PINGY_TOKEN: "${PINGY_TOKEN:-}"

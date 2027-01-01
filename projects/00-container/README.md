@@ -12,7 +12,7 @@ projects/00-container/
 ├── README.md
 ├── front-proxy/         # proxy satu port publish (:8000 / $PORT)
 ├── gateway/             # proxy OpenCode /oc (:5055)
-├── pingy/               # Pingy Lite report (:5056, ROUTE=1 -> /pingy/)
+├── pingy/               # Node SSH Pinggy tunnel manager (:5056, ROUTE=1 -> /pingy/)
 └── xray/                # Xray VLESS+REALITY (:443)
 ```
 

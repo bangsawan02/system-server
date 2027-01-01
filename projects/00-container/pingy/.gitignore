@@ -1,2 +1,4 @@
-# Log runtime bila pingy.js dijalankan langsung (mode --watch --log)
+# Log & state runtime
 *.log
+data/
+tunnels.json

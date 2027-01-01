@@ -1,0 +1,18 @@
+{
+  "name": "ssh-pingy",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Node.js SSH Pinggy tunnel manager & CLI untuk expose layanan lokal (Termux SSH, HTTP, TLS)",
+  "main": "pingy.js",
+  "bin": {
+    "ssh-pingy": "./pingy.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node pingy.js --serve --listen 0.0.0.0:5056",
+    "termux": "node pingy.js termux",
+    "expose": "node pingy.js expose"
+  }
+}

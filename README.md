@@ -227,7 +227,7 @@ system-server/
 | `OPENCODE_VERSION` | `v2.5.1` | Versi binary OpenCode yang diunduh **saat docker build** ke `/usr/local/bin/opencode` (ganti = rebuild) |
 | `OPENCODE_SHA256` | (kosong) | Pin sha256 tarball rilis OpenCode (kosong = tanpa verifikasi saat build) |
 | `OPENCODE_BIN` | (kosong) | Override path binary OpenCode (default kosong = binary baked di image) |
-| `ENABLE_PINGY` | `1` | Jalankan Pingy Lite di `projects/00-container/pingy` |
+| `ENABLE_PINGY` | `1` | Jalankan Node SSH Pinggy di `projects/00-container/pingy` |
 | `PINGY_PORT` | `5056` | Port `pingy` (juga route `/pingy/` di front-proxy) |
 | `PINGY_TOKEN` | (kosong) | Token API Pingy (kosong = teruskan `SERVER_TOKEN`) |
 | `FRONT_PROXY_PORT` | (kosong) | Port publish `front-proxy` (kosong = ikuti env `PORT` platform, lalu 8000) |
