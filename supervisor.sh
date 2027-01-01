@@ -15,6 +15,10 @@ WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
 TOKEN_FILE="${TOKEN_FILE:-/data/server-token}"
 TOKEN="${SERVER_TOKEN:-}"
 ALLOW_NO_AUTH="${ALLOW_NO_AUTH:-0}"
+# Cakupan login gate: "dashboard" = hanya rute "/" yang butuh sesi/token
+# (route API lain bebas), "all" = semua route butuh token seperti sebelumnya.
+AUTH_SCOPE="${AUTH_SCOPE:-dashboard}"
+case "$AUTH_SCOPE" in all|dashboard) ;; *) AUTH_SCOPE=dashboard;; esac
 RUNTIME_AUTO_INSTALL="${RUNTIME_AUTO_INSTALL:-1}"
 ALLOW_PACKAGE_INSTALL="${ALLOW_PACKAGE_INSTALL:-1}"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-/data/toolchains}"
@@ -660,8 +664,13 @@ auto_run_projects() {
 handle() {
     load_token
     if [ "$METHOD" = "OPTIONS" ]; then send_response 204 "text/plain" ""; exit 0; fi
-    local at; at="$(get_auth_token)"
-    if [ "$REQ_PATH" != "/healthz" ] && [ "$REQ_PATH" != "/health" ] && [ "$REQ_PATH" != "/login" ] && [ "$REQ_PATH" != "/logout" ]; then
+    local at _gate=0; at="$(get_auth_token)"
+    case "$REQ_PATH" in
+        /healthz|/health|/login|/logout) _gate=0;;
+        /) _gate=1;;
+        *) [ "$AUTH_SCOPE" = "all" ] && _gate=1;;
+    esac
+    if [ "$_gate" = "1" ]; then
         if ! check_auth "$at"; then
             # Browser yang membuka dashboard tanpa sesi diarahkan ke halaman
             # login, bukan diberi JSON 401; klien API tetap menerima 401.

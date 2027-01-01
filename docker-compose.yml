@@ -46,6 +46,8 @@ services:
     environment:
       SERVER_TOKEN: "${SERVER_TOKEN:-}"
       ALLOW_NO_AUTH: "0"
+      # dashboard = login gate hanya di rute "/", all = semua route butuh token.
+      AUTH_SCOPE: "${AUTH_SCOPE:-dashboard}"
       PORT: "8000"
       HOST: "0.0.0.0"
       WORKSPACE_DIR: "/workspace"

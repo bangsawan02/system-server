@@ -52,8 +52,11 @@ docker compose exec system-server cat /data/server-token
 # atau langsung baca file host-nya: data/server-token
 ```
 
-Server jalan di `http://localhost:8000/` — butuh header
-`Authorization: Bearer <SERVER_TOKEN>` untuk semua endpoint kecuali `/healthz`.
+Server jalan di `http://localhost:8000/`. Login gate hanya di rute `/`
+(dashboard): tanpa sesi/token, `/` diarahkan ke `/login` dan password-nya
+`SERVER_TOKEN`. Route API lain (`/info`, `/exec`, `/files/*`, `/repo/*`, dst.)
+bebas diakses tanpa token secara default — set `AUTH_SCOPE=all` di `.env` bila
+ingin semua endpoint kembali mewajibkan header `Authorization: Bearer <SERVER_TOKEN>`.
 OpenCode tersedia di `http://localhost:4096/`; binary resmi menyajikan UI dari
 root, bukan subpath `/oc`. Login dengan username
 `opencode` dan password yang sama dengan `SERVER_TOKEN` (atau isi
