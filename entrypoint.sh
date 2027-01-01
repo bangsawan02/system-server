@@ -132,16 +132,30 @@ fi
 # bawah hanya terpakai bila OPENCODE_BIN di-override eksplisit atau image
 # kustom tanpa binary baked; unduhan runtime di blok fallback hanya berjalan
 # bila binary yang terpilih tidak ada sama sekali.
+OPENCODE_PID_FILE="${OPENCODE_PID_FILE:-/data/opencode/opencode.pid}"
 start_opencode() {
   mkdir -p /data/opencode
-  HOME=/data/opencode \
-  XDG_CONFIG_HOME=/data/opencode/config \
-  XDG_DATA_HOME=/data/opencode/data \
-  XDG_CACHE_HOME=/data/opencode/cache \
-  OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
-    "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
-    >/proc/1/fd/1 2>&1 &
+  # Jalankan OpenCode di sesi terpisah (setsid) di luar manager npm,
+  # supaya npm run restart / npm stop / reload proyek tidak pernah mematikan OpenCode.
+  if command -v setsid >/dev/null 2>&1; then
+    HOME=/data/opencode \
+    XDG_CONFIG_HOME=/data/opencode/config \
+    XDG_DATA_HOME=/data/opencode/data \
+    XDG_CACHE_HOME=/data/opencode/cache \
+    OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
+      setsid "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
+      >/proc/1/fd/1 2>&1 </dev/null &
+  else
+    HOME=/data/opencode \
+    XDG_CONFIG_HOME=/data/opencode/config \
+    XDG_DATA_HOME=/data/opencode/data \
+    XDG_CACHE_HOME=/data/opencode/cache \
+    OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
+      "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
+      >/proc/1/fd/1 2>&1 </dev/null &
+  fi
   OPENCODE_PID=$!
+  printf '%s\n' "$OPENCODE_PID" > "$OPENCODE_PID_FILE" 2>/dev/null || true
   local i
   for i in $(seq 1 30); do
     if ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
@@ -242,7 +256,7 @@ SOCAT_PID=$!
 # xray, dan proyek npm/node/python/sh baru) langsung sebagai proses native dan
 # hanya me-restart front-proxy bila file front-proxy.py/port di repo berubah.
 
-trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; [ -n "$FRONT_NATIVE_PID" ] && kill "$FRONT_NATIVE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
+trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true; [ -n "$FRONT_NATIVE_PID" ] && kill "$FRONT_NATIVE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
 
 SUP_RETRY_AT=0
 while kill -0 "$SOCAT_PID" 2>/dev/null; do

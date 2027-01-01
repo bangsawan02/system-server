@@ -11,7 +11,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "node pingy.js --serve --listen 0.0.0.0:5056",
+    "start": "node pingy.js --serve",
     "termux": "node pingy.js termux",
     "expose": "node pingy.js expose"
   }

@@ -921,7 +921,7 @@ setInterval(() => { loadTunnels(); if (activeLogId) refreshLog(); }, 4000);
 
 /* ---------------- HTTP Server ---------------- */
 function parseListen(s, defPort = 5056) {
-  if (!s) return { host: '127.0.0.1', port: defPort };
+  if (!s) return { host: process.env.PINGY_HOST || '0.0.0.0', port: defPort };
   const idx = s.lastIndexOf(':');
   if (idx > 0 && !s.startsWith('[')) {
     const h = s.slice(0, idx);
@@ -941,7 +941,7 @@ async function serve(opts) {
   manager.startAutoTunnels();
 
   const attempts = new Map(); // ip -> { count, resetAt }
-  const { host, port } = parseListen(opts.listen, toPort(process.env.PINGY_PORT) || 5056);
+  const { host, port } = parseListen(opts.listen, toPort(process.env.PINGY_PORT) || toPort(process.env.PORT) || 5056);
 
   function send(res, status, body, ct = 'application/json', extraHeaders = {}) {
     const payload = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);

@@ -775,7 +775,7 @@ ROUTES_PLACEHOLDER
 <input id="projectInput" type="text" value="projects/00-container" aria-label="Path project di repo hasil sync">
 <button id="runBtn">Sync + Jalankan</button>
 </div>
-<p class="hint">Path project relatif terhadap repo hasil sync. Untuk <code>projects/00-container</code>, cukup klik tombol ini untuk sync + reload/restart process manager npm (tanpa build image).</p>
+<p class="hint">Path project relatif terhadap repo hasil sync. Untuk <code>projects/00-container</code>, tombol ini sync + restart proyek npm tanpa build image; <b>OpenCode tetap hidup</b>.</p>
 <div id="result"></div>
 <script>
 const token = "TOKEN_PLACEHOLDER";
@@ -822,7 +822,7 @@ document.getElementById("runBtn").onclick = async () => {
   const res = document.getElementById("result");
   const project = (document.getElementById("projectInput").value || "").trim() || "projects/00-container";
   const isContainer = project === "projects/00-container";
-  if (isContainer && !confirm("Sinkronkan repo lalu restart process manager 00-container? Layanan aktif akan restart singkat tanpa build image.")) return;
+  if (isContainer && !confirm("Sinkronkan repo lalu restart proyek npm di 00-container? OpenCode tetap hidup dan tidak ikut mati.")) return;
   btn.disabled = true; syncBtn.disabled = true;
   res.style.display = "block";
   const lines = ["1. Sinkronisasi repo..."];

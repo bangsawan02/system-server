@@ -37,6 +37,9 @@ const SUPERVISOR_HASH_FILE = path.join(STATE_DIR, 'run-supervisor.sha256');
 const NATIVE_FP_PID_FILE = path.join(STATE_DIR, 'native-front-proxy.pid');
 const NATIVE_FP_HASH_FILE = path.join(STATE_DIR, 'native-front-proxy.sha256');
 const NATIVE_FP_PORT_FILE = path.join(STATE_DIR, 'native-front-proxy.port');
+const OPENCODE_PID_FILE = process.env.OPENCODE_PID_FILE || '/data/opencode/opencode.pid';
+const OPENCODE_PORT = Number(process.env.OPENCODE_PORT || 4096) || 4096;
+const PROTECTED_PROJECTS = new Set(['opencode']);
 const SUPERVISOR_LOG_FILE = path.join(LOGS_DIR, 'manager.log');
 
 const ENABLE_PROJECTS = (process.env.ENABLE_PROJECTS ?? process.env.ENABLE_PROJECT_CONTAINERS ?? '1') === '1';
@@ -325,21 +328,8 @@ function findPyEntry(dir) {
 }
 
 function resolveProjectCommand(name, dir, port, meta) {
-  if (name === 'front-proxy') {
-    return { cmd: 'python3', args: [path.join(dir, 'front-proxy.py')], usesNpm: false };
-  }
-  if (name === 'gateway') {
-    return { cmd: 'python3', args: [path.join(dir, 'main.py')], usesNpm: false };
-  }
-  if (name === 'pingy') {
-    return { cmd: process.execPath, args: [path.join(dir, 'pingy.js'), '--serve', '--listen', `0.0.0.0:${port}`], usesNpm: false };
-  }
-  if (name === 'xray') {
-    return { cmd: 'sh', args: [path.join(dir, 'run.sh')], usesNpm: false };
-  }
-  if (meta.command) {
-    return { cmd: 'sh', args: ['-c', meta.command], usesNpm: false };
-  }
+  // Semua proyek dijalankan lewat npm start jika memiliki package.json
+  // (termasuk front-proxy, gateway, pingy, xray, dan proyek baru).
   const pkgPath = path.join(dir, 'package.json');
   if (fs.existsSync(pkgPath)) {
     let pkg = null;
@@ -351,7 +341,21 @@ function resolveProjectCommand(name, dir, port, meta) {
     if (entry) {
       return { cmd: process.execPath, args: [path.join(dir, entry)], usesNpm: true };
     }
-    return null;
+  }
+  if (meta.command) {
+    return { cmd: 'sh', args: ['-c', meta.command], usesNpm: false };
+  }
+  if (name === 'front-proxy') {
+    return { cmd: 'python3', args: [path.join(dir, 'front-proxy.py')], usesNpm: false };
+  }
+  if (name === 'gateway') {
+    return { cmd: 'python3', args: [path.join(dir, 'main.py')], usesNpm: false };
+  }
+  if (name === 'pingy') {
+    return { cmd: process.execPath, args: [path.join(dir, 'pingy.js'), '--serve', '--listen', `0.0.0.0:${port}`], usesNpm: false };
+  }
+  if (name === 'xray') {
+    return { cmd: 'sh', args: [path.join(dir, 'run.sh')], usesNpm: false };
   }
   if (fs.existsSync(path.join(dir, 'run.sh'))) {
     const sh = fs.existsSync('/bin/bash') ? 'bash' : 'sh';
@@ -501,6 +505,22 @@ function writeRoutesFile(routesObj) {
   }
 }
 
+function getProtectedServicesStatus() {
+  const rawPid = readText(OPENCODE_PID_FILE);
+  const pid = Number.parseInt(rawPid, 10);
+  const alive = Number.isInteger(pid) && pid > 0 && isPidAlive(pid);
+  const listening = isPortListening(OPENCODE_PORT);
+  return {
+    opencode: {
+      protected: true,
+      pid: alive ? pid : null,
+      running: alive || listening,
+      port: OPENCODE_PORT,
+      note: 'terisolasi (tidak ikut mati saat npm restart/stop)',
+    },
+  };
+}
+
 function writeStatusFile() {
   const projects = {};
   for (const [name, entry] of children.entries()) {
@@ -521,6 +541,7 @@ function writeStatusFile() {
     managerPid: process.pid,
     updatedAt: new Date().toISOString(),
     repoDir: REPO_DIR,
+    protected: getProtectedServicesStatus(),
     projects,
   };
   try { writeAtomic(STATUS_FILE, JSON.stringify(payload, null, 2) + '\n'); } catch {}
@@ -560,6 +581,9 @@ async function reconcile() {
         if (!ent.isDirectory()) continue;
         const name = ent.name;
         if (!PROJECT_NAME_RE.test(name)) continue;
+        // OpenCode istimewa: dikelola terpisah oleh entrypoint.sh (setsid),
+        // tidak pernah disentuh, dihentikan, atau direstart oleh npm/manager.js.
+        if (PROTECTED_PROJECTS.has(name)) continue;
 
         const dir = path.join(PROJECTS_DIR, name);
         const meta = readProjectMeta(dir);
@@ -867,6 +891,10 @@ function cmdRestart(target) {
     console.error(`[00-container] nama proyek tidak valid: ${target}`);
     process.exit(1);
   }
+  if (target && PROTECTED_PROJECTS.has(target)) {
+    console.error(`[00-container] ${target} dilindungi — tidak ikut mati/restart oleh npm.`);
+    process.exit(1);
+  }
   if (target) {
     writeAtomic(path.join(STATE_DIR, `restart-${target}.flag`), `${Date.now()}\n`);
   } else {
@@ -877,7 +905,7 @@ function cmdRestart(target) {
     process.exit(1);
   }
   process.kill(pid, 'SIGHUP');
-  console.log(`[00-container] restart ${target || 'semua proyek'} dikirim ke manager (pid ${pid})`);
+  console.log(`[00-container] restart ${target || 'semua proyek npm'} dikirim ke manager (pid ${pid}) — opencode tetap hidup`);
 }
 
 async function cmdStop() {
@@ -894,7 +922,7 @@ async function cmdStop() {
   if (isPidAlive(pid)) {
     try { process.kill(pid, 'SIGKILL'); } catch {}
   }
-  console.log(`[00-container] manager (pid ${pid}) dihentikan`);
+  console.log(`[00-container] manager (pid ${pid}) dihentikan — opencode tetap hidup`);
 }
 
 function cmdStatus(asJson) {
@@ -907,6 +935,8 @@ function cmdStatus(asJson) {
   for (const [, p] of Object.entries(data.projects || {})) {
     p.running = Boolean(p.pid && isPidAlive(p.pid));
   }
+  const prot = getProtectedServicesStatus();
+  data.protected = prot;
   if (asJson) {
     console.log(JSON.stringify(data, null, 2));
     return;
@@ -916,11 +946,11 @@ function cmdStatus(asJson) {
   console.log(`Updated     : ${data.updatedAt || '-'}`);
   console.log('');
   const names = Object.keys(data.projects || {}).sort();
-  if (names.length === 0) {
-    console.log('(belum ada proyek terdaftar)');
-    return;
-  }
   console.log(`${'PROJECT'.padEnd(18)} ${'STATUS'.padEnd(18)} ${'PID'.padEnd(8)} ${'PORT'.padEnd(7)} ${'ROUTE'.padEnd(14)} COMMAND`);
+  const oc = prot.opencode;
+  console.log(
+    `${'opencode'.padEnd(18)} ${(oc.running ? 'protected(live)' : 'protected(off)').padEnd(18)} ${String(oc.pid || '-').padEnd(8)} ${String(oc.port).padEnd(7)} ${'/oc/'.padEnd(14)} ${oc.note}`
+  );
   for (const n of names) {
     const p = data.projects[n];
     const st = p.running ? (p.external ? 'running(boot)' : 'running') : 'stopped';

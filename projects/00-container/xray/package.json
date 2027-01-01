@@ -1,0 +1,9 @@
+{
+  "name": "ss-xray",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Xray VLESS + REALITY + Vision proxy",
+  "scripts": {
+    "start": "sh run.sh"
+  }
+}

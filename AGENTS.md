@@ -21,7 +21,7 @@ curl -H "Authorization: Bearer $SERVER_TOKEN" http://127.0.0.1:$HOST_PORT/info
 npm run status                 # lihat PID, port, route
 npm run reload                 # scan ulang folder proyek baru
 npm run restart -- pingy       # restart satu proyek saja
-npm run restart                # restart semua proyek
+npm run restart                # restart semua proyek npm (OpenCode tetap hidup)
 npm run logs -- pingy          # lihat log proyek
 ```
 

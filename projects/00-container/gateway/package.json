@@ -1,0 +1,9 @@
+{
+  "name": "ss-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Gateway reverse proxy /oc ke OpenCode (:4096)",
+  "scripts": {
+    "start": "python3 main.py"
+  }
+}

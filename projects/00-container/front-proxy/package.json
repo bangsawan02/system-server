@@ -1,0 +1,9 @@
+{
+  "name": "ss-front-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Front proxy satu port publish (routing /oc, /pingy, /xray, dan API system-server)",
+  "scripts": {
+    "start": "python3 front-proxy.py"
+  }
+}

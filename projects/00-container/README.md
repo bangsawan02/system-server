@@ -20,10 +20,11 @@ projects/00-container/
 
 | Nama | Command | Port | Catatan |
 |---|---|---|---|
-| `front-proxy` | `python3 front-proxy/front-proxy.py` | `8000` / `$PORT` | Handoff mulus dari proses bootstrap `entrypoint.sh` |
-| `gateway` | `python3 gateway/main.py` | `5055` | Proxy `/oc/` ke OpenCode `127.0.0.1:4096` |
-| `pingy` | `node pingy/pingy.js --serve --listen 0.0.0.0:<port>` | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy` |
-| `xray` | `sh xray/run.sh` | `443` | Config/key tetap persisten di `/data/xray` |
+| `opencode` *(istimewa)* | `setsid opencode serve --port 4096` *(oleh `entrypoint.sh`)* | `4096` | **Dilindungi** — tidak ikut mati/restart saat `npm run restart` / `npm stop` |
+| `front-proxy` | `npm start` (`python3 front-proxy.py`) | `8000` / `$PORT` | Handoff mulus dari proses bootstrap `entrypoint.sh` |
+| `gateway` | `npm start` (`python3 main.py`) | `5055` | Proxy `/oc/` ke OpenCode `127.0.0.1:4096` |
+| `pingy` | `npm start` (`node pingy.js --serve`) | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy` |
+| `xray` | `npm start` (`sh run.sh`) | `443` | Config/key tetap persisten di `/data/xray` |
 
 ## Perintah npm (Restart / Kelola Mudah)
 
