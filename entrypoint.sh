@@ -10,6 +10,8 @@
 # 6. Jalankan supervisor.sh lewat socat dan awasi; socat yang mati
 #    di-restart di tempat, bukan dengan mematikan container (PID 1
 #    keluar = PID namespace dibongkar = OpenCode ikut mati).
+# 7. Saat SIGTERM/SIGINT: matikan OpenCode dengan graceful shutdown (tunggu
+#    flush SQLite) lalu jalankan hook backup bila dikonfigurasi.
 set -u
 
 # Perintah custom (mis. `docker run <image> bash`) dijalankan apa adanya.
@@ -105,7 +107,282 @@ fi
 # bawah hanya terpakai bila OPENCODE_BIN di-override eksplisit atau image
 # kustom tanpa binary baked; unduhan runtime di blok fallback hanya berjalan
 # bila binary yang terpilih tidak ada sama sekali.
-OPENCODE_PID_FILE="${OPENCODE_PID_FILE:-/data/opencode/opencode.pid}"
+OPENCODE_HOME="${OPENCODE_HOME:-/data/opencode}"
+OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-$OPENCODE_HOME/config}"
+OPENCODE_DATA_DIR="${OPENCODE_DATA_DIR:-$OPENCODE_HOME/data}"
+OPENCODE_CACHE_DIR="${OPENCODE_CACHE_DIR:-$OPENCODE_HOME/cache}"
+OPENCODE_STATE_DIR="${OPENCODE_STATE_DIR:-$OPENCODE_DATA_DIR/opencode}"
+OPENCODE_PID_FILE="${OPENCODE_PID_FILE:-$OPENCODE_HOME/opencode.pid}"
+OPENCODE_SHUTDOWN_TIMEOUT="${OPENCODE_SHUTDOWN_TIMEOUT:-8}"
+OPENCODE_BACKUP_FILE="${OPENCODE_BACKUP_FILE:-}"
+OPENCODE_BACKUP_HOOK="${OPENCODE_BACKUP_HOOK:-}"
+OPENCODE_RESTORE_HOOK="${OPENCODE_RESTORE_HOOK:-}"
+OPENCODE_BACKUP_INTERVAL="${OPENCODE_BACKUP_INTERVAL:-0}"
+OPENCODE_RESTORE_FORCE="${OPENCODE_RESTORE_FORCE:-0}"
+case "$OPENCODE_SHUTDOWN_TIMEOUT" in ''|*[!0-9]*) OPENCODE_SHUTDOWN_TIMEOUT=8;; esac
+case "$OPENCODE_BACKUP_INTERVAL" in ''|*[!0-9]*) OPENCODE_BACKUP_INTERVAL=0;; esac
+
+OPENCODE_RESTORED=0
+OPENCODE_DIR_WARNED=0
+SHUTTING_DOWN=0
+SOCAT_PID=""
+AUTO_SYNC_PID=""
+EXTRA_PORTS_PID=""
+BACKUP_LOOP_PID=""
+
+ensure_opencode_dirs() {
+  mkdir -p \
+    "$OPENCODE_HOME" \
+    "$OPENCODE_CONFIG_DIR" \
+    "$OPENCODE_DATA_DIR" \
+    "$OPENCODE_CACHE_DIR" \
+    "$OPENCODE_STATE_DIR" \
+    "$(dirname "$OPENCODE_PID_FILE")" 2>/dev/null || {
+      if [ "$OPENCODE_DIR_WARNED" != "1" ]; then
+        echo "[entrypoint] PERINGATAN: gagal membuat direktori OpenCode di $OPENCODE_HOME" >&2
+        OPENCODE_DIR_WARNED=1
+      fi
+      return 1
+    }
+  chmod 700 "$OPENCODE_HOME" "$OPENCODE_CONFIG_DIR" "$OPENCODE_DATA_DIR" "$OPENCODE_STATE_DIR" 2>/dev/null || true
+}
+
+opencode_state_is_empty() {
+  [ -z "$(ls -A "$OPENCODE_STATE_DIR" 2>/dev/null)" ] && \
+  [ -z "$(ls -A "$OPENCODE_CONFIG_DIR" 2>/dev/null)" ]
+}
+
+opencode_create_backup_archive() {
+  local reason="${1:-shutdown}"
+  [ -n "$OPENCODE_BACKUP_FILE" ] || return 0
+  if opencode_state_is_empty; then
+    echo "[entrypoint] backup OpenCode dilewati ($reason): direktori data & config masih kosong"
+    return 0
+  fi
+  local out_dir tmp_archive stage_dir="" rc=0
+  out_dir="$(dirname "$OPENCODE_BACKUP_FILE")"
+  mkdir -p "$out_dir" 2>/dev/null || {
+    echo "[entrypoint] PERINGATAN: gagal membuat direktori backup $out_dir" >&2
+    return 1
+  }
+  tmp_archive="${OPENCODE_BACKUP_FILE}.tmp.$$"
+  if [ "$reason" = "interval" ] && command -v python3 >/dev/null 2>&1; then
+    stage_dir="$(mktemp -d /tmp/opencode-backup.XXXXXX 2>/dev/null || true)"
+    if [ -n "$stage_dir" ]; then
+      if python3 - "$OPENCODE_HOME" "$OPENCODE_STATE_DIR" "$OPENCODE_CONFIG_DIR" "$stage_dir" <<'PYBACKUP'
+import os, shutil, sqlite3, sys
+
+oc_home, state_dir, config_dir, stage_dir = sys.argv[1:5]
+
+def copy_tree(src, rel_base):
+    if not os.path.isdir(src):
+        return
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        dst_root = os.path.join(stage_dir, rel_base) if rel == "." else os.path.join(stage_dir, rel_base, rel)
+        os.makedirs(dst_root, exist_ok=True)
+        for name in files:
+            src_f = os.path.join(root, name)
+            dst_f = os.path.join(dst_root, name)
+            if name.endswith((".db-wal", ".db-shm", ".db-journal")):
+                continue
+            if os.path.islink(src_f):
+                continue
+            if name.endswith(".db"):
+                try:
+                    s_conn = sqlite3.connect(f"file:{src_f}?mode=ro", uri=True, timeout=5.0)
+                    d_conn = sqlite3.connect(dst_f)
+                    try:
+                        s_conn.backup(d_conn)
+                    finally:
+                        d_conn.close()
+                        s_conn.close()
+                    continue
+                except Exception:
+                    pass
+            shutil.copy2(src_f, dst_f)
+
+state_rel = os.path.relpath(state_dir, oc_home)
+config_rel = os.path.relpath(config_dir, oc_home)
+copy_tree(state_dir, state_rel if not state_rel.startswith("..") else "data/opencode")
+copy_tree(config_dir, config_rel if not config_rel.startswith("..") else "config")
+PYBACKUP
+      then
+        tar -czf "$tmp_archive" -C "$stage_dir" . || rc=$?
+      else
+        rc=1
+      fi
+      rm -rf "$stage_dir" 2>/dev/null || true
+    else
+      rc=1
+    fi
+  else
+    local -a items=()
+    local rel
+    rel="${OPENCODE_STATE_DIR#$OPENCODE_HOME/}"
+    if [ "$rel" != "$OPENCODE_STATE_DIR" ] && [ -d "$OPENCODE_STATE_DIR" ]; then
+      items+=("$rel")
+    fi
+    rel="${OPENCODE_CONFIG_DIR#$OPENCODE_HOME/}"
+    if [ "$rel" != "$OPENCODE_CONFIG_DIR" ] && [ -d "$OPENCODE_CONFIG_DIR" ]; then
+      items+=("$rel")
+    fi
+    if [ "${#items[@]}" -gt 0 ]; then
+      tar -czf "$tmp_archive" -C "$OPENCODE_HOME" "${items[@]}" || rc=$?
+    else
+      tar -czf "$tmp_archive" -C "$OPENCODE_STATE_DIR" . || rc=$?
+    fi
+  fi
+  if [ "$rc" -eq 0 ] && [ -s "$tmp_archive" ]; then
+    mv -f "$tmp_archive" "$OPENCODE_BACKUP_FILE" || rc=$?
+  else
+    rm -f "$tmp_archive" 2>/dev/null || true
+    [ "$rc" -eq 0 ] && rc=1
+  fi
+  if [ "$rc" -eq 0 ]; then
+    echo "[entrypoint] backup arsip OpenCode berhasil ($reason) -> $OPENCODE_BACKUP_FILE"
+  else
+    echo "[entrypoint] PERINGATAN: gagal membuat arsip backup OpenCode ($reason) -> $OPENCODE_BACKUP_FILE" >&2
+  fi
+  return "$rc"
+}
+
+opencode_restore_data() {
+  [ "$OPENCODE_RESTORED" = "1" ] && return 0
+  OPENCODE_RESTORED=1
+  ensure_opencode_dirs || true
+  if [ -n "$OPENCODE_RESTORE_HOOK" ]; then
+    echo "[entrypoint] menjalankan OPENCODE_RESTORE_HOOK ..."
+    if OPENCODE_HOME="$OPENCODE_HOME"        OPENCODE_CONFIG_DIR="$OPENCODE_CONFIG_DIR"        OPENCODE_DATA_DIR="$OPENCODE_DATA_DIR"        OPENCODE_CACHE_DIR="$OPENCODE_CACHE_DIR"        OPENCODE_STATE_DIR="$OPENCODE_STATE_DIR"        OPENCODE_BACKUP_FILE="$OPENCODE_BACKUP_FILE"        bash -c "$OPENCODE_RESTORE_HOOK"; then
+      echo "[entrypoint] OPENCODE_RESTORE_HOOK selesai"
+    else
+      echo "[entrypoint] PERINGATAN: OPENCODE_RESTORE_HOOK gagal — lanjut boot tanpa memblokir" >&2
+    fi
+  elif [ -n "$OPENCODE_BACKUP_FILE" ]; then
+    if [ ! -s "$OPENCODE_BACKUP_FILE" ]; then
+      echo "[entrypoint] arsip backup belum ditemukan ($OPENCODE_BACKUP_FILE) — mulai sesi baru"
+    elif [ "$OPENCODE_RESTORE_FORCE" != "1" ] && ! opencode_state_is_empty; then
+      echo "[entrypoint] data OpenCode sudah ada di $OPENCODE_STATE_DIR — lewati restore arsip (set OPENCODE_RESTORE_FORCE=1 untuk menimpa)"
+    elif tar -tzf "$OPENCODE_BACKUP_FILE" >/dev/null 2>&1; then
+      echo "[entrypoint] merestore data OpenCode dari $OPENCODE_BACKUP_FILE ..."
+      if tar -xzf "$OPENCODE_BACKUP_FILE" -C "$OPENCODE_HOME"; then
+        ensure_opencode_dirs || true
+        echo "[entrypoint] restore OpenCode berhasil"
+      else
+        echo "[entrypoint] PERINGATAN: gagal ekstrak backup OpenCode dari $OPENCODE_BACKUP_FILE" >&2
+      fi
+    else
+      echo "[entrypoint] PERINGATAN: arsip backup korup/tidak valid: $OPENCODE_BACKUP_FILE" >&2
+    fi
+  fi
+}
+
+opencode_backup_data() {
+  local reason="${1:-shutdown}"
+  [ -n "$OPENCODE_BACKUP_FILE" ] || [ -n "$OPENCODE_BACKUP_HOOK" ] || return 0
+  if opencode_state_is_empty; then
+    echo "[entrypoint] backup OpenCode dilewati ($reason): direktori data & config masih kosong"
+    return 0
+  fi
+  local lock_dir="/tmp/opencode-backup.lock"
+  local lock_pid_file="$lock_dir/pid"
+  local got_lock=0
+  if mkdir "$lock_dir" 2>/dev/null; then
+    got_lock=1
+  else
+    local owner_pid
+    owner_pid="$(cat "$lock_pid_file" 2>/dev/null || echo '')"
+    if [ -n "$owner_pid" ] && ! pid_is_alive "$owner_pid"; then
+      rm -rf "$lock_dir" 2>/dev/null || true
+      mkdir "$lock_dir" 2>/dev/null && got_lock=1
+    fi
+  fi
+  if [ "$got_lock" != "1" ]; then
+    if [ "$reason" = "shutdown" ]; then
+      local _w owner_pid
+      for _w in $(seq 1 20); do
+        sleep 0.2
+        owner_pid="$(cat "$lock_pid_file" 2>/dev/null || echo '')"
+        if [ -n "$owner_pid" ] && ! pid_is_alive "$owner_pid"; then
+          rm -rf "$lock_dir" 2>/dev/null || true
+        fi
+        if mkdir "$lock_dir" 2>/dev/null; then
+          got_lock=1
+          break
+        fi
+      done
+    else
+      echo "[entrypoint] backup OpenCode dilewati ($reason): backup lain sedang berjalan"
+      return 0
+    fi
+  fi
+  if [ "$got_lock" = "1" ]; then
+    printf '%s\n' "${BASHPID:-$$}" > "$lock_pid_file" 2>/dev/null || true
+    # Bersihkan lock secara eksplisit di akhir fungsi (tanpa menimpa trap TERM/INT)
+    local rc=0
+    if [ -n "$OPENCODE_BACKUP_FILE" ]; then
+      opencode_create_backup_archive "$reason" || rc=1
+    fi
+    if [ -n "$OPENCODE_BACKUP_HOOK" ]; then
+      echo "[entrypoint] menjalankan OPENCODE_BACKUP_HOOK ($reason) ..."
+      if OPENCODE_BACKUP_REASON="$reason"          OPENCODE_HOME="$OPENCODE_HOME"          OPENCODE_CONFIG_DIR="$OPENCODE_CONFIG_DIR"          OPENCODE_DATA_DIR="$OPENCODE_DATA_DIR"          OPENCODE_CACHE_DIR="$OPENCODE_CACHE_DIR"          OPENCODE_STATE_DIR="$OPENCODE_STATE_DIR"          OPENCODE_BACKUP_FILE="$OPENCODE_BACKUP_FILE"          bash -c "$OPENCODE_BACKUP_HOOK"; then
+        echo "[entrypoint] OPENCODE_BACKUP_HOOK selesai ($reason)"
+      else
+        echo "[entrypoint] PERINGATAN: OPENCODE_BACKUP_HOOK gagal ($reason)" >&2
+        rc=1
+      fi
+    fi
+    rm -rf "$lock_dir" 2>/dev/null || true
+    return "$rc"
+  fi
+  return 1
+}
+
+stop_opencode_gracefully() {
+  if [ -s "$OPENCODE_PID_FILE" ]; then
+    local pf_pid
+    pf_pid="$(awk '{print $1}' "$OPENCODE_PID_FILE" 2>/dev/null)"
+    case "$pf_pid" in ''|*[!0-9]*) ;; *) OPENCODE_PID="$pf_pid";; esac
+  fi
+  if [ -n "${OPENCODE_PID:-}" ] && pid_is_alive "$OPENCODE_PID"; then
+    echo "[entrypoint] menghentikan OpenCode (pid $OPENCODE_PID) secara graceful (timeout ${OPENCODE_SHUTDOWN_TIMEOUT}s) ..."
+    kill -TERM "$OPENCODE_PID" 2>/dev/null || true
+    local ticks=$(( OPENCODE_SHUTDOWN_TIMEOUT * 5 )) _t
+    for _t in $(seq 1 "$ticks"); do
+      pid_is_alive "$OPENCODE_PID" || break
+      sleep 0.2
+    done
+    if pid_is_alive "$OPENCODE_PID"; then
+      echo "[entrypoint] OpenCode belum berhenti setelah ${OPENCODE_SHUTDOWN_TIMEOUT}s, kirim SIGKILL" >&2
+      kill -KILL "$OPENCODE_PID" 2>/dev/null || true
+      for _t in $(seq 1 5); do
+        pid_is_alive "$OPENCODE_PID" || break
+        sleep 0.2
+      done
+    else
+      echo "[entrypoint] OpenCode berhenti dengan bersih"
+    fi
+  fi
+  rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true
+  OPENCODE_PID=""
+}
+
+graceful_shutdown() {
+  [ "$SHUTTING_DOWN" = "1" ] && return 0
+  SHUTTING_DOWN=1
+  trap '' TERM INT HUP
+  echo "[entrypoint] menerima sinyal berhenti, menjalankan graceful shutdown ..."
+  for _bg in "${BACKUP_LOOP_PID:-}" "${AUTO_SYNC_PID:-}" "${EXTRA_PORTS_PID:-}"; do
+    [ -n "$_bg" ] && kill -TERM "$_bg" 2>/dev/null || true
+  done
+  [ -n "${FRONT_NATIVE_PID:-}" ] && kill -TERM "$FRONT_NATIVE_PID" 2>/dev/null || true
+  [ -n "${SOCAT_PID:-}" ] && kill -TERM "$SOCAT_PID" 2>/dev/null || true
+  stop_opencode_gracefully
+  opencode_backup_data shutdown || true
+  sync 2>/dev/null || true
+  echo "[entrypoint] graceful shutdown selesai"
+  exit 0
+}
 
 # pid_is_alive: hidup = ada di /proc dan bukan zombie. kill -0 saja tidak
 # cukup karena zombie (anak PID 1 yang belum di-reap) tetap membalas
@@ -122,8 +399,12 @@ pid_is_alive() {
   [ "$state" != "Z" ]
 }
 
+# Jangan bunuh OpenCode/socat pada SIGHUP (sering terkirim saat reload).
+trap '' HUP
+trap graceful_shutdown TERM INT
+
 start_opencode() {
-  mkdir -p /data/opencode "$(dirname "$OPENCODE_PID_FILE")" 2>/dev/null || true
+  ensure_opencode_dirs || true
   rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true
   # Jalankan OpenCode di sesi terpisah (setsid) di luar manager npm,
   # supaya npm run restart / npm stop / reload proyek tidak pernah mematikan OpenCode.
@@ -134,19 +415,19 @@ start_opencode() {
   # itulah yang selalu menunjuk proses OpenCode yang sebenarnya,
   # dan pidfile lama (dari boot sebelumnya) dibuang lebih dulu.
   if command -v setsid >/dev/null 2>&1; then
-    HOME=/data/opencode \
-    XDG_CONFIG_HOME=/data/opencode/config \
-    XDG_DATA_HOME=/data/opencode/data \
-    XDG_CACHE_HOME=/data/opencode/cache \
+    HOME="$OPENCODE_HOME" \
+    XDG_CONFIG_HOME="$OPENCODE_CONFIG_DIR" \
+    XDG_DATA_HOME="$OPENCODE_DATA_DIR" \
+    XDG_CACHE_HOME="$OPENCODE_CACHE_DIR" \
     OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
       setsid bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' _ \
       "$OPENCODE_PID_FILE" "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
       >/proc/1/fd/1 2>&1 </dev/null &
   else
-    HOME=/data/opencode \
-    XDG_CONFIG_HOME=/data/opencode/config \
-    XDG_DATA_HOME=/data/opencode/data \
-    XDG_CACHE_HOME=/data/opencode/cache \
+    HOME="$OPENCODE_HOME" \
+    XDG_CONFIG_HOME="$OPENCODE_CONFIG_DIR" \
+    XDG_DATA_HOME="$OPENCODE_DATA_DIR" \
+    XDG_CACHE_HOME="$OPENCODE_CACHE_DIR" \
     OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
       bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' _ \
       "$OPENCODE_PID_FILE" "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
@@ -204,6 +485,11 @@ try_start_opencode() {
   fi
   return 1
 }
+
+# Pastikan direktori OpenCode selalu siap dan jalankan hook restore sekali
+# sebelum OpenCode dinyalakan pertama kali.
+ensure_opencode_dirs || true
+opencode_restore_data || true
 
 # Start awal: hanya bila binary sudah ada sekarang (baked di image /
 # OPENCODE_BIN eksplisit). Binary fallback dari repo yang belum ter-sync
@@ -296,6 +582,21 @@ if [ -n "${EXTRA_PORTS:-}" ]; then
     done
     wait
   ) &
+  EXTRA_PORTS_PID=$!
+fi
+
+# --- 6b) Backup berkala OpenCode (opsional) ----------------------------
+if [ "$OPENCODE_BACKUP_INTERVAL" -gt 0 ] && { [ -n "$OPENCODE_BACKUP_FILE" ] || [ -n "$OPENCODE_BACKUP_HOOK" ]; }; then
+  (
+    trap 'exit 0' TERM INT
+    while true; do
+      sleep "$OPENCODE_BACKUP_INTERVAL" &
+      wait $! || exit 0
+      opencode_backup_data interval || true
+    done
+  ) &
+  BACKUP_LOOP_PID=$!
+  echo "[entrypoint] backup berkala OpenCode aktif setiap ${OPENCODE_BACKUP_INTERVAL}s"
 fi
 
 # --- 7) Auto-sync repo secara berkala (background) ---------------------
@@ -327,6 +628,7 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
       fi
     done
   ) &
+  AUTO_SYNC_PID=$!
 fi
 
 # --- 8) Jalankan supervisor.sh lewat socat di port internal (diawasi) ----------
@@ -349,9 +651,7 @@ start_socat
 # namespace dibongkar dan OpenCode (yang setsid) ikut mati juga.
 # Loop hanya berakhir lewat trap TERM/INT (container stop).
 
-# Jangan bunuh OpenCode/socat pada SIGHUP (sering terkirim saat reload).
-trap '' HUP
-trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true; [ -n "$FRONT_NATIVE_PID" ] && kill "$FRONT_NATIVE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+# Trap HUP/TERM/INT sudah dipasang di awal (graceful_shutdown).
 
 SUP_RETRY_AT=0
 while true; do
