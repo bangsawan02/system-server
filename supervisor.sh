@@ -48,7 +48,7 @@ json_escape() { jq -Rsn -r '[inputs] | join("") | @json' | sed 's/^"//; s/"$//';
 send_response() { local s="$1" ct="$2" b="$3"; local l; l="$(LC_ALL=C printf '%s' "$b" | wc -c | tr -d '[:space:]')"; printf 'HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %s\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Access-Token\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\r\n%s' "$s" "$ct" "$l" "$b"; }
 send_json() { send_response "$1" "application/json" "$2"; }
 send_error() { local s="$1" m="$2" r; r="$(jq -cn --arg e "$m" '{error:$e}' 2>/dev/null)"; [ -n "$r" ] || r='{"error":"error"}'; send_json "$s" "$r"; }
-send_redirect() { local loc="$1" sc="${2:-}" extra=""; [ -n "$sc" ] && extra="Set-Cookie: $sc\r\n"; printf 'HTTP/1.1 302 Found\r\nLocation: %s\r\n%bContent-Length: 0\r\n\r\n' "$loc" "$extra"; }
+send_redirect() { local loc="$1" sc="${2:-}" sc2="${3:-}" extra=""; [ -n "$sc" ] && extra="Set-Cookie: $sc\r\n"; [ -n "$sc2" ] && extra="${extra}Set-Cookie: $sc2\r\n"; printf 'HTTP/1.1 302 Found\r\nLocation: %s\r\n%bContent-Length: 0\r\n\r\n' "$loc" "$extra"; }
 login_page() { # status pesan-error?
     local status="${1:-200}" msg="${2:-}" html
     html="$(cat <<'HTMLEOF'
@@ -974,7 +974,7 @@ HTMLEOF
                     elif [ "$ALLOW_NO_AUTH" = "1" ] || { [ -n "$TOKEN" ] && ct_equal "$pw" "$TOKEN"; }; then
                         rm -f "$_attfile"
                         [ "$(get_header_val 'X-Forwarded-Proto')" = "https" ] && _sec="; Secure"
-                        send_redirect "/" "ss_session=$(session_token); HttpOnly; Path=/; SameSite=Lax; Max-Age=604800$_sec"
+                        send_redirect "/" "ss_session=$(session_token); HttpOnly; Path=/; SameSite=Lax; Max-Age=604800$_sec" "oc=; Path=/; Max-Age=0"
                     else
                         if [ $((_now - _first)) -ge 60 ]; then _cnt=1; _first="$_now"; else _cnt=$((_cnt + 1)); fi
                         printf '%s %s\n' "$_cnt" "$_first" > "$_attfile" 2>/dev/null || true

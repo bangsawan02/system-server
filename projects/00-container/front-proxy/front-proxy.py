@@ -81,7 +81,7 @@ _routes_cache = {}
 _routes_mtime = None
 
 
-_RESERVED_EXACT = {"/exec", "/run", "/info", "/tools", "/health", "/healthz", "/login", "/logout"}
+_RESERVED_EXACT = {"/exec", "/run", "/info", "/tools", "/health", "/healthz", "/login", "/logout", "/dashboard"}
 _RESERVED_PREFIXES = ("/oc", "/api", "/repo", "/files")
 
 
@@ -127,7 +127,7 @@ def _match_project_route(path):
             rest = path[len(route_path):] or "/"
             if not rest.startswith("/"):
                 rest = "/" + rest
-            return port, rest
+            return route_path, port, rest
     return None
 
 
@@ -448,6 +448,14 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self):
         _parsed = urlsplit(self.path)
         _pth = _parsed.path or "/"
+        if _pth == "/dashboard" or _pth == "/dashboard/":
+            # Bersihkan cookie oc=1 supaya "/" kembali ke dashboard System Server.
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header("Set-Cookie", "oc=; path=/; max-age=0")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if _pth == "/oc" or _pth.startswith("/oc/"):
             self._redirect_oc(_parsed)
             return
@@ -462,9 +470,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         _project_route = _match_project_route(_pth)
         if _project_route is not None:
-            # Project container 00-container hanya melayani dari root;
-            # strip prefix route-nya di sini.
-            _port, _rest = _project_route
+            # Pastikan route proyek (mis. /pingy) punya trailing slash agar
+            # redirect/link relatif seperti ./login tidak nyasar ke /login -> /.
+            _route_path, _port, _rest = _project_route
+            if _pth == _route_path and self.command in ("GET", "HEAD"):
+                _loc = _route_path + "/" + (("?" + _parsed.query) if _parsed.query else "")
+                self.send_response(302)
+                self.send_header("Location", _loc)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.path = _rest + (("?" + _parsed.query) if _parsed.query else "")
             self._proxy(_port)
         elif _gateway_path(self.path, self.headers):
