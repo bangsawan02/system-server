@@ -267,8 +267,16 @@ function buildConfig(parsed) {
     stream.grpcSettings = { serviceName: parsed.serviceName };
   }
 
-  const user = { id: parsed.uuid, encryption: parsed.encryption };
-  if (parsed.flow) user.flow = parsed.flow;
+  // Xray >= v25/26: outbound VLESS memakai settings FLAT
+  // (address/port/id/encryption/flow langsung di "settings");
+  // bentuk lama settings.vnext sudah dihapus binary-nya.
+  const outboundSettings = {
+    address: parsed.host,
+    port: parsed.port,
+    id: parsed.uuid,
+    encryption: parsed.encryption,
+  };
+  if (parsed.flow) outboundSettings.flow = parsed.flow;
 
   return {
     log: { loglevel: 'warning' },
@@ -277,7 +285,7 @@ function buildConfig(parsed) {
       {
         tag: 'proxy',
         protocol: 'vless',
-        settings: { vnext: [{ address: parsed.host, port: parsed.port, users: [user] }] },
+        settings: outboundSettings,
         streamSettings: stream,
       },
       { tag: 'direct', protocol: 'freedom' },
@@ -288,7 +296,8 @@ function buildConfig(parsed) {
       rules: [
         { type: 'field', outboundTag: 'direct', domain: ['localhost'] },
         { type: 'field', outboundTag: 'direct', ip: PRIVATE_CIDRS },
-        { type: 'field', outboundTag: 'proxy' },
+        // Catch-all wajib punya field kondisi di Xray v26 (rule kosong ditolak).
+        { type: 'field', outboundTag: 'proxy', ip: ['0.0.0.0/0', '::/0'] },
       ],
     },
   };
