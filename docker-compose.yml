@@ -65,6 +65,13 @@ services:
       OPENCODE_BIN: ""
       # Port tambahan yang dibuka di dalam container (misal Xray: 443,8080,1080).
       EXTRA_PORTS: ""
+      # Project 00-container: podman service (socket lokal saja, tidak di-publish
+      # ke host). Podman sudah baked di image; project yang menghidupkan &
+      # mengawasi service-nya. Docker daemon tidak dipasang (tidak jalan normal
+      # di gVisor); ENABLE_DOCKERD=1 hanya untuk eksperimen. MIN_MEM_MB = guardrail OOM.
+      ENABLE_DOCKERD: "0"
+      ENABLE_PODMAN: "1"
+      MIN_MEM_MB: "1024"
 
     volumes:
       - ./workspace-data:/workspace

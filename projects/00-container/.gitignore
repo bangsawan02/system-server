@@ -1,0 +1,11 @@
+# State runtime utama memang di /data (volume), bukan di folder project.
+# Baris berikut hanya jaring pengaman bila CONTAINER_STATE_DIR diarahkan ke sini.
+.cache/
+data/
+run/
+bin/
+*.sock
+*.log
+env.sh
+storage-driver
+cgroups-disabled

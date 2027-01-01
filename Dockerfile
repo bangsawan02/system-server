@@ -2,9 +2,16 @@
 # ============================================================================
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
-# Image hanya memasang utilitas yang dibutuhkan server, Python, dan Node.js.
+# Image memasang utilitas server, Python, Node.js, dan Podman langsung saat
+# build, agar project container (projects/00-container) tidak perlu apt-get
+# saat container start. Docker (dockerd) sengaja TIDAK dipasang: di kernel
+# gVisor daemon bisa dipaksa naik tetapi `docker run` gagal (runc tidak bisa
+# mount cgroup) — runtime container yang dipakai adalah Podman (crun).
 # Go, compiler, dan toolchain tambahan tidak dipasang saat build; runtime
 # yang didukung dipasang otomatis ketika project membutuhkannya.
+# Catatan: binary dockerd/podman di image hanya jadi bahan; daemon hanya
+# masuk akal dijalankan di container privileged (docker-compose.yml) dan
+# dihidupkan project 00-container, bukan oleh entrypoint itu sendiri.
 #
 # Binary OpenCode TIDAK dipasang di image: binary-nya disimpan di project
 # gateway eksternal di repo hasil sync, yaitu
@@ -37,6 +44,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-server openssh-client \
         bash socat jq tar xz-utils util-linux \
         python3 python3-pip python3-venv \
+        iproute2 iptables nftables uidmap slirp4netns fuse-overlayfs \
+        podman \
         && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # --- Runtime Node.js bawaan untuk project yang tidak perlu versi khusus -------

@@ -98,7 +98,9 @@ langsung di `http://localhost:4096/`.
 | Dashboard browser | `GET /` (Accept: text/html) |
 
 Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
-`jq`, `tar`, Python 3, pip, dan Node.js. Compiler, Go, serta toolchain
+`jq`, `tar`, Python 3, pip, Node.js, dan Podman. Service Podman dihidupkan
+project `projects/00-container` (socket Unix lokal saja); Docker daemon
+tidak dipasang karena tidak bisa jalan normal di kernel gVisor. Compiler, Go, serta toolchain
 lain tidak dipasang saat build image; pasang hanya bila project membutuhkannya.
 
 ## Auto-install runtime (on-demand)
@@ -151,7 +153,7 @@ Folder project dikenali dari penanda berikut:
 | Node | `package.json` | `npm install` + `npm start` (fallback tanpa script start: `node <entry>`) |
 | Shell / SSH | `*.sh` | `bash <entry dikenal / satu-satunya .sh>` |
 | Go | `go.mod` | `go run .` |
-| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (butuh docker CLI di container) |
+| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (butuh daemon Docker; image ini hanya Podman — lihat `projects/00-container`) |
 
 ```bash
 TOKEN=token-kamu; BASE=http://localhost:8000
