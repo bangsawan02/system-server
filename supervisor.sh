@@ -580,6 +580,9 @@ button:hover{background:#1d4ed8}
 button:disabled{opacity:0.6;cursor:not-allowed}
 #result{margin-top:1rem;padding:0.8rem;background:#f0f0f0;border-radius:4px;white-space:pre-wrap;font-family:monospace;font-size:0.9rem;display:none}
 .auth-note{font-size:0.85rem;color:#666;margin-bottom:1rem}
+.run-row{margin-top:1rem;display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center}
+#projectInput{padding:0.45rem;border:1px solid #ccc;border-radius:4px;min-width:260px;font-size:1rem}
+.hint{font-size:0.85rem;color:#666}
 </style>
 </head>
 <body>
@@ -593,6 +596,11 @@ button:disabled{opacity:0.6;cursor:not-allowed}
 <tr><th>Toolchain</th><td>TOOLCHAIN_PLACEHOLDER</td></tr>
 </table>
 <button id="syncBtn">Sinkronkan Repo Sekarang</button>
+<div class="run-row">
+<input id="projectInput" type="text" value="projects/00-container" aria-label="Path project di repo hasil sync">
+<button id="runBtn">Sync + Jalankan</button>
+</div>
+<p class="hint">Path project relatif terhadap repo hasil sync. Khusus <code>projects/00-container</code>, tombol ini men-restart supervisor-nya (gateway /oc dan Xray mati sesaat) agar kode baru termuat.</p>
 <div id="result"></div>
 <script>
 const token = "TOKEN_PLACEHOLDER";
@@ -616,6 +624,63 @@ document.getElementById("syncBtn").onclick = async () => {
     res.textContent = "Gagal: " + e.message;
   }
   btn.disabled = false;
+};
+async function postJson(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    body: JSON.stringify(body || {})
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (e) {}
+  return {status: r.status, ok: r.ok, text: text, json: json};
+}
+document.getElementById("runBtn").onclick = async () => {
+  const btn = document.getElementById("runBtn");
+  const syncBtn = document.getElementById("syncBtn");
+  const res = document.getElementById("result");
+  const project = (document.getElementById("projectInput").value || "").trim() || "projects/00-container";
+  const isContainer = project === "projects/00-container";
+  if (isContainer && !confirm("Sinkronkan repo lalu restart supervisor 00-container? Gateway (/oc) dan Xray akan mati sesaat sampai container naik lagi.")) return;
+  btn.disabled = true; syncBtn.disabled = true;
+  res.style.display = "block";
+  const lines = ["1. Sinkronisasi repo..."];
+  const show = () => { res.textContent = lines.join(String.fromCharCode(10)); };
+  show();
+  try {
+    const s = await postJson("/repo/sync", {});
+    if (!s.ok || !s.json || s.json.success !== true) {
+      lines.push("Sinkron GAGAL (HTTP " + s.status + ")", s.text, "", "Project tidak dijalankan.");
+      show();
+      return;
+    }
+    lines.push("Sinkron OK (head " + (s.json.head || "-") + ")");
+    if (isContainer) {
+      lines.push("2. Restart supervisor (/repo/stop)...");
+      show();
+      const stop = await postJson("/repo/stop", {project: project});
+      lines.push("Stop supervisor: HTTP " + stop.status + " " + stop.text);
+      if (stop.status !== 200 && stop.status !== 404) {
+        lines.push("", "Restart dibatalkan: stop gagal.");
+        show();
+        return;
+      }
+      lines.push("3. Menjalankan supervisor (/repo/run)...");
+    } else {
+      lines.push("2. Menjalankan project (/repo/run)...");
+    }
+    show();
+    const r = await postJson("/repo/run", {project: project});
+    lines.push("", "Run " + project + ": HTTP " + r.status, r.text);
+    if (r.status === 409) lines.push("", "Catatan: project sudah berjalan. Untuk 00-container, pakai tombol ini dengan project projects/00-container agar supervisor ikut direstart.");
+    show();
+  } catch (e) {
+    lines.push("Gagal: " + e.message);
+    show();
+  } finally {
+    btn.disabled = false; syncBtn.disabled = false;
+  }
 };
 </script>
 </body>
