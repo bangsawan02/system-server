@@ -110,9 +110,10 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # (ensure_runtime mengunduh ke /data/toolchains), python3-pip/python3-venv
 # (ensure_runtime memasangnya bila project membutuhkannya), iproute2/nftables
 # (tidak dibutuhkan: semua container project host-network).
-# iptables/uidmap/slirp4netns/fuse-overlayfs tidak ditulis eksplisit karena
-# itu Depends keras paket podman di Debian — apt tetap memasangnya sebagai
-# dependensi podman core yang dipertahankan.
+# uidmap + slirp4netns ditulis eksplisit: di Debian keduanya hanya Recommends
+# podman, sehingga --no-install-recommends melewatkannya dan supervisor harus
+# apt-get install saat cold start (butuh jaringan tiap boot). Dengan dibakar di
+# sini, container langsung bisa menyalakan podman tanpa apt sama sekali.
 # Cache-mount: arsip .deb + daftar paket bertahan antar-build di builder,
 # jadi build ulang tidak mengunduh ulang paket podman dkk. Isi mount tidak
 # masuk image, jadi `apt-get clean`/hapus lists lama tidak diperlukan lagi.
@@ -123,7 +124,7 @@ RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked \
         openssh-server openssh-client \
         bash socat jq tar xz-utils util-linux \
         python3 \
-        podman
+        podman crun conmon uidmap slirp4netns
 
 # --- Binary OpenCode: diunduh saat build, publish langsung siap ---------------
 # Tarball (134 MB) disimpan di cache-mount: build ulang dengan versi yang
