@@ -2,10 +2,10 @@
 'use strict';
 
 /* ============================================================================
- * 00-container/manager.js — Process Manager Native (Node.js + npm)
+ * node-project/manager.js — Process Manager Native (Node.js + npm)
  *
  * Menggantikan Podman + image bersama (Containerfile.shared / ss-shared.tar.gz).
- * Menjalankan semua subfolder di projects/00-container/ langsung sebagai proses
+ * Menjalankan semua subfolder di projects/node-project/ langsung sebagai proses
  * native (tanpa daemon container, tanpa pull/build/import image).
  *
  * Perintah:
@@ -24,7 +24,7 @@ const { spawn, spawnSync } = require('child_process');
 
 const SCRIPT_DIR = __dirname;
 const REPO_DIR = process.env.SYSTEM_REPO_DIR || path.resolve(SCRIPT_DIR, '..', '..');
-const PROJECTS_DIR = path.join(REPO_DIR, 'projects', '00-container');
+const PROJECTS_DIR = path.join(REPO_DIR, 'projects', 'node-project');
 const STATE_DIR = process.env.CONTAINER_STATE_DIR || '/data/container-runtime';
 const TOOLCHAIN_DIR = process.env.TOOLCHAIN_DIR || '/data/toolchains';
 const RUN_DIR = path.join(STATE_DIR, 'run');
@@ -68,7 +68,7 @@ function ensureDirs() {
 }
 
 function log(msg) {
-  const line = `[00-container] ${msg}\n`;
+  const line = `[node-project] ${msg}\n`;
   try { process.stderr.write(line); } catch {}
   try {
     fs.mkdirSync(LOGS_DIR, { recursive: true });
@@ -884,11 +884,11 @@ async function cmdStart() {
 function cmdReload() {
   const pid = readManagerPid();
   if (!pid) {
-    console.error('[00-container] manager tidak sedang berjalan. Jalankan: npm start');
+    console.error('[node-project] manager tidak sedang berjalan. Jalankan: npm start');
     process.exit(1);
   }
   process.kill(pid, 'SIGHUP');
-  console.log(`[00-container] reload dikirim ke manager (pid ${pid})`);
+  console.log(`[node-project] reload dikirim ke manager (pid ${pid})`);
 }
 
 function cmdRestart(target) {
@@ -896,11 +896,11 @@ function cmdRestart(target) {
   const pid = readManagerPid();
   const isAll = target === '--all' || target === 'all';
   if (target && !isAll && !PROJECT_NAME_RE.test(target)) {
-    console.error(`[00-container] nama proyek tidak valid: ${target}`);
+    console.error(`[node-project] nama proyek tidak valid: ${target}`);
     process.exit(1);
   }
   if (target && PROTECTED_PROJECTS.has(target)) {
-    console.error(`[00-container] ${target} dilindungi — tidak ikut mati/restart oleh npm.`);
+    console.error(`[node-project] ${target} dilindungi — tidak ikut mati/restart oleh npm.`);
     process.exit(1);
   }
   if (isAll) {
@@ -913,18 +913,18 @@ function cmdRestart(target) {
     writeAtomic(path.join(STATE_DIR, 'restart-projects.flag'), `${Date.now()}\n`);
   }
   if (!pid) {
-    console.error('[00-container] manager tidak sedang berjalan. Jalankan: npm start');
+    console.error('[node-project] manager tidak sedang berjalan. Jalankan: npm start');
     process.exit(1);
   }
   process.kill(pid, 'SIGHUP');
   const label = isAll ? 'semua proyek npm (termasuk gateway/front-proxy)' : (target || 'proyek npm (gateway/front-proxy tetap hidup)');
-  console.log(`[00-container] restart ${label} dikirim ke manager (pid ${pid}) — opencode tetap hidup`);
+  console.log(`[node-project] restart ${label} dikirim ke manager (pid ${pid}) — opencode tetap hidup`);
 }
 
 async function cmdStop() {
   const pid = readManagerPid();
   if (!pid) {
-    console.log('[00-container] manager tidak sedang berjalan.');
+    console.log('[node-project] manager tidak sedang berjalan.');
     return;
   }
   process.kill(pid, 'SIGTERM');
@@ -935,7 +935,7 @@ async function cmdStop() {
   if (isPidAlive(pid)) {
     try { process.kill(pid, 'SIGKILL'); } catch {}
   }
-  console.log(`[00-container] manager (pid ${pid}) dihentikan — opencode tetap hidup`);
+  console.log(`[node-project] manager (pid ${pid}) dihentikan — opencode tetap hidup`);
 }
 
 function cmdStatus(asJson) {
@@ -978,7 +978,7 @@ function cmdLogs(target, linesCount) {
     ? path.join(LOGS_DIR, `${target}.log`)
     : SUPERVISOR_LOG_FILE;
   if (!fs.existsSync(file)) {
-    console.error(`[00-container] log tidak ditemukan: ${file}`);
+    console.error(`[node-project] log tidak ditemukan: ${file}`);
     process.exit(1);
   }
   const content = fs.readFileSync(file, 'utf8');
@@ -1029,6 +1029,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`[00-container] FATAL: ${err && err.stack ? err.stack : err}`);
+  console.error(`[node-project] FATAL: ${err && err.stack ? err.stack : err}`);
   process.exit(1);
 });

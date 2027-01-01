@@ -7,11 +7,11 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "bash projects/00-container/run.sh start",
-    "restart": "npm --prefix projects/00-container run restart --",
-    "reload": "npm --prefix projects/00-container run reload",
-    "stop": "npm --prefix projects/00-container run stop",
-    "status": "npm --prefix projects/00-container run status",
-    "logs": "npm --prefix projects/00-container run logs --"
+    "start": "bash projects/node-project/run.sh start",
+    "restart": "npm --prefix projects/node-project run restart --",
+    "reload": "npm --prefix projects/node-project run reload",
+    "stop": "npm --prefix projects/node-project run stop",
+    "status": "npm --prefix projects/node-project run status",
+    "logs": "npm --prefix projects/node-project run logs --"
   }
 }

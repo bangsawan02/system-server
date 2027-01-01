@@ -603,10 +603,10 @@ start_project_background() {
 }
 
 restart_container_supervisor_if_changed() {
-    # Process manager 00-container (run.sh + manager.js + package.json) tidak
+    # Process manager node-project (run.sh + manager.js + package.json) tidak
     # membaca ulang kodenya sendiri dari disk. Bila hash gabungan berubah,
     # restart prosesnya agar kode manager terbaru langsung aktif.
-    local base="$SYSTEM_REPO_DIR/projects/00-container"
+    local base="$SYSTEM_REPO_DIR/projects/node-project"
     local statedir="${CONTAINER_STATE_DIR:-/data/container-runtime}"
     local hashfile="$statedir/run-supervisor.sha256"
     local cur stored found pid _f
@@ -617,27 +617,27 @@ restart_container_supervisor_if_changed() {
         done
     } | sha256sum | awk '{print $1}')"
     [ -n "$cur" ] || return 0
-    found="$(find_project_pid "projects/00-container")" || return 0
+    found="$(find_project_pid "projects/node-project")" || return 0
     stored="$(cat "$hashfile" 2>/dev/null || true)"
     [ "$stored" = "$cur" ] && return 0
     pid="${found%% *}"
-    log "manager 00-container berubah — restart supervisor pid $pid"
+    log "manager node-project berubah — restart supervisor pid $pid"
     kill_project_pid "$pid" || true
-    rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$(project_key "projects/00-container").pid" \
-          "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "projects/00-container").pid"
+    rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$(project_key "projects/node-project").pid" \
+          "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "projects/node-project").pid"
 }
 
 auto_run_projects() {
     local d project types rc fail=0
     [ -d "$SYSTEM_REPO_DIR" ] || { log "repo belum tersedia; project tidak dijalankan"; return 0; }
     restart_container_supervisor_if_changed
-    # Mode utama: system-server hanya menyalakan supervisor 00-container;
+    # Mode utama: system-server hanya menyalakan supervisor node-project;
     # project lain (gateway, xray) berjalan sebagai container di dalamnya
     # (OpenCode server tetap native oleh entrypoint). AUTO_RUN_ALL_PROJECTS=1
     # untuk perilaku lama (semua project folder dijalankan native).
     local -a dirs=()
-    if [ "${AUTO_RUN_ALL_PROJECTS:-0}" != "1" ] && [ -d "$SYSTEM_REPO_DIR/projects/00-container" ]; then
-        dirs=("$SYSTEM_REPO_DIR/projects/00-container/")
+    if [ "${AUTO_RUN_ALL_PROJECTS:-0}" != "1" ] && [ -d "$SYSTEM_REPO_DIR/projects/node-project" ]; then
+        dirs=("$SYSTEM_REPO_DIR/projects/node-project/")
     else
         dirs=("$SYSTEM_REPO_DIR"/*/ "$SYSTEM_REPO_DIR"/*/*/)
     fi
@@ -655,7 +655,7 @@ auto_run_projects() {
             log "project berjalan: $project (pid $PROJECT_PID)"
         elif [ "$rc" = "2" ]; then
             log "project sudah berjalan: $project (pid $PROJECT_PID)"
-            if [ "$project" = "projects/00-container" ] && [ -f "$d/manager.js" ] && command -v node >/dev/null 2>&1; then
+            if [ "$project" = "projects/node-project" ] && [ -f "$d/manager.js" ] && command -v node >/dev/null 2>&1; then
                 node "$d/manager.js" reload >/dev/null 2>&1 || true
             fi
         else
@@ -769,13 +769,13 @@ td,th{padding:0.35rem;font-size:0.85rem}
 <tr><td><a href="/xray">/xray</a></td><td>Info cara pakai Xray (statis dari front-proxy)</td></tr>
 ROUTES_PLACEHOLDER
 </table></div>
-<p class="hint">Baris project berasal dari <code>routes.json</code> yang ditulis process manager npm/Node.js (<code>projects/00-container</code>). API system-server (Bearer/cookie sesi): <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
+<p class="hint">Baris project berasal dari <code>routes.json</code> yang ditulis process manager npm/Node.js (<code>projects/node-project</code>). API system-server (Bearer/cookie sesi): <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
 <button id="syncBtn">Sinkronkan Repo Sekarang</button>
 <div class="run-row">
-<input id="projectInput" type="text" value="projects/00-container" aria-label="Path project di repo hasil sync">
+<input id="projectInput" type="text" value="projects/node-project" aria-label="Path project di repo hasil sync">
 <button id="runBtn">Sync + Jalankan</button>
 </div>
-<p class="hint">Path project relatif terhadap repo hasil sync. Untuk <code>projects/00-container</code>, tombol ini sync + restart proyek npm tanpa build image; <b>OpenCode tetap hidup</b>.</p>
+<p class="hint">Path project relatif terhadap repo hasil sync. Untuk <code>projects/node-project</code>, tombol ini sync + restart proyek npm tanpa build image; <b>OpenCode tetap hidup</b>.</p>
 <div id="result"></div>
 <script>
 const token = "TOKEN_PLACEHOLDER";
@@ -820,9 +820,9 @@ document.getElementById("runBtn").onclick = async () => {
   const btn = document.getElementById("runBtn");
   const syncBtn = document.getElementById("syncBtn");
   const res = document.getElementById("result");
-  const project = (document.getElementById("projectInput").value || "").trim() || "projects/00-container";
-  const isContainer = project === "projects/00-container";
-  if (isContainer && !confirm("Sinkronkan repo lalu restart proyek npm di 00-container? OpenCode tetap hidup dan tidak ikut mati.")) return;
+  const project = (document.getElementById("projectInput").value || "").trim() || "projects/node-project";
+  const isContainer = project === "projects/node-project";
+  if (isContainer && !confirm("Sinkronkan repo lalu restart proyek npm di node-project? OpenCode tetap hidup dan tidak ikut mati.")) return;
   btn.disabled = true; syncBtn.disabled = true;
   res.style.display = "block";
   const lines = ["1. Sinkronisasi repo..."];
@@ -853,7 +853,7 @@ document.getElementById("runBtn").onclick = async () => {
     show();
     const r = await postJson("/repo/run", {project: project});
     lines.push("", "Run " + project + ": HTTP " + r.status, r.text);
-    if (r.status === 409) lines.push("", "Catatan: project sudah berjalan. Untuk 00-container, pakai tombol ini dengan project projects/00-container agar supervisor ikut direstart.");
+    if (r.status === 409) lines.push("", "Catatan: project sudah berjalan. Untuk node-project, pakai tombol ini dengan project projects/node-project agar supervisor ikut direstart.");
     show();
   } catch (e) {
     lines.push("Gagal: " + e.message);

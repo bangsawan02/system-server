@@ -8,7 +8,7 @@
 # - Control plane: supervisor.sh, entrypoint.sh, repo-sync.sh, front-proxy.py
 #
 # Tidak ada Podman, tidak ada Docker-in-Docker, tidak ada build/import image
-# tambahan saat runtime. Semua proyek di projects/00-container/ dijalankan
+# tambahan saat runtime. Semua proyek di projects/node-project/ dijalankan
 # langsung sebagai proses native oleh manager.js (via npm scripts).
 #
 # Build args:
@@ -124,7 +124,7 @@ WORKDIR /app
 COPY supervisor.sh /app/supervisor.sh
 COPY entrypoint.sh /entrypoint.sh
 COPY repo-sync.sh /app/repo-sync.sh
-COPY projects/00-container/front-proxy/front-proxy.py /app/front-proxy.py
+COPY projects/node-project/front-proxy/front-proxy.py /app/front-proxy.py
 
 RUN chmod +x /entrypoint.sh /app/supervisor.sh /app/repo-sync.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \

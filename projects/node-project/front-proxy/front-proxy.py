@@ -12,11 +12,11 @@ proxy kecil ini duduk di PORT:
   - route UI dikenal (/automations, /settings, /connect, /components,
     /new-session, /server/<server>/session/<id>) -> gateway (selalu,
     tak tergantung cookie; "/" tetap diputuskan cookie)
-  - route project 00-container (/pingy, dst.) -> port container ybs;
+  - route project node-project (/pingy, dst.) -> port container ybs;
                               daftar route dibaca dari ROUTES_FILE yang
-                              ditulis supervisor 00-container, prefix
+                              ditulis supervisor node-project, prefix
                               di-strip di sini (project baru cukup tambah
-                              folder di 00-container, tanpa edit file ini)
+                              folder di node-project, tanpa edit file ini)
   - /xray, /xray/ (GET)   -> halaman info cara pakai Xray (statis, tanpa secret)
   - path system (/info, /files/*, /repo/*, dst) -> system-server 8001
   - selain itu            -> 404 (bukan route UI; jangan teruskan ke SPA)
@@ -73,7 +73,7 @@ def _is_system_path(path):
     return path in SYSTEM_PATHS or path.startswith(SYSTEM_PREFIXES)
 
 
-# Route project 00-container: {"/pingy": 5056, ...} ditulis supervisor ke
+# Route project node-project: {"/pingy": 5056, ...} ditulis supervisor ke
 # ROUTES_FILE setiap kali daftar project berubah; muat ulang hanya bila
 # mtime berubah. Bila file belum ada (supervisor belum pernah menulis),
 # pakai fallback bawaan /pingy agar project pingy tetap bisa dibuka.

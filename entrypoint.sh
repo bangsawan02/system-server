@@ -77,7 +77,7 @@ if [ -z "${OPENCODE_BIN:-}" ]; then
   if [ -x /usr/local/bin/opencode ]; then
     OPENCODE_BIN=/usr/local/bin/opencode
   elif [ -n "${SYSTEM_REPO_DIR:-}" ]; then
-    OPENCODE_BIN="$SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode"
+    OPENCODE_BIN="$SYSTEM_REPO_DIR/projects/node-project/gateway/opencode/opencode"
   fi
 fi
 OPENCODE_PID=""
@@ -548,10 +548,10 @@ fi
 # misalnya binary baked tidak ada dan binary baru tersedia dari repo
 # hasil sync. Bila start awal sudah berjalan (atau sedang di-retry
 # watchdog), blok ini tidak menyalakan OpenCode kedua.
-if [ -n "${SYSTEM_REPO_DIR:-}" ] && [ -f "$SYSTEM_REPO_DIR/projects/00-container/gateway/main.py" ]; then
+if [ -n "${SYSTEM_REPO_DIR:-}" ] && [ -f "$SYSTEM_REPO_DIR/projects/node-project/gateway/main.py" ]; then
   if [ ! -x "$OPENCODE_BIN" ]; then
-    echo "[entrypoint] binary OpenCode belum ada, mencoba unduh via projects/00-container/gateway/main.py ..."
-    python3 "$SYSTEM_REPO_DIR/projects/00-container/gateway/main.py" --download-opencode 2>/dev/null || \
+    echo "[entrypoint] binary OpenCode belum ada, mencoba unduh via projects/node-project/gateway/main.py ..."
+    python3 "$SYSTEM_REPO_DIR/projects/node-project/gateway/main.py" --download-opencode 2>/dev/null || \
       echo "[entrypoint] PERINGATAN: unduhan OpenCode otomatis gagal, Anda dapat pasang manual di $OPENCODE_BIN" >&2
   fi
 fi
@@ -642,7 +642,7 @@ start_socat
 
 # --- 9) Pengawasan proses native (tanpa Podman / container image) -------------
 # Port publish (${PORT:-8000}) dilayani front-proxy.py native (langkah 1b).
-# manager.js (projects/00-container) menjalankan proyek lain (gateway, pingy,
+# manager.js (projects/node-project) menjalankan proyek lain (gateway, pingy,
 # xray, dan proyek npm/node/python/sh baru) langsung sebagai proses native dan
 # hanya me-restart front-proxy bila file front-proxy.py/port di repo berubah.
 # Loop ini tidak pernah keluar karena proses anak mati: OpenCode dan
@@ -675,16 +675,16 @@ while true; do
     sleep 2
     start_socat
   fi
-  # Watchdog leader supervisor 00-container: bila mati, start ulang via
+  # Watchdog leader supervisor node-project: bila mati, start ulang via
   # auto-run (yang juga me-restart bila hash run.sh berubah). Dibatasi
   # satu percobaan per 30 detik agar tidak spawn berulang saat gagal start.
   SUP_PID=""
-  for _pf in "$SYSTEM_REPO_DIR/.system-server/pids/projects-00%2Dcontainer.pid" "$SYSTEM_REPO_DIR/.system-server/pids/projects-00-container.pid"; do
+  for _pf in "$SYSTEM_REPO_DIR/.system-server/pids/projects-node%2Dproject.pid" "$SYSTEM_REPO_DIR/.system-server/pids/projects-node-project.pid"; do
     if [ -f "$_pf" ]; then SUP_PID="$(awk '{print $1}' "$_pf" 2>/dev/null)"; break; fi
   done
   if [ -z "$SUP_PID" ] || ! kill -0 "$SUP_PID" 2>/dev/null; then
     if [ "$(date +%s)" -ge "$SUP_RETRY_AT" ]; then
-      echo "[entrypoint] supervisor 00-container tidak berjalan, mencoba start ulang ..."
+      echo "[entrypoint] supervisor node-project tidak berjalan, mencoba start ulang ..."
       /app/supervisor.sh --auto-run-projects || true
       SUP_RETRY_AT=$(( $(date +%s) + 30 ))
     fi

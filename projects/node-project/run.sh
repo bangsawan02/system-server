@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ============================================================================
-# 00-container — Process Manager Native (Node.js + npm, tanpa Podman/image)
+# node-project — Process Manager Native (Node.js + npm, tanpa Podman/image)
 #
 # Wrapper kompatibel untuk supervisor.sh, entrypoint.sh, dan CLI.
 # Semua proyek dijalankan langsung sebagai proses native oleh manager.js
 # tanpa Podman, tanpa Docker daemon, dan tanpa build/import container image.
 #
 # Perintah:
-#   bash projects/00-container/run.sh [start|reload|restart [nama]|stop|status|logs [nama]]
+#   bash projects/node-project/run.sh [start|reload|restart [nama]|stop|status|logs [nama]]
 #   atau via npm:
 #     npm start | npm run reload | npm run restart [-- nama] | npm run status | npm run logs [-- nama] | npm stop
 # ============================================================================
@@ -33,7 +33,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 if ! command -v node >/dev/null 2>&1; then
-    printf '[00-container] ERROR: node tidak ditemukan di PATH\n' >&2
+    printf '[node-project] ERROR: node tidak ditemukan di PATH\n' >&2
     exit 1
 fi
 
@@ -45,9 +45,9 @@ if [ "$#" -gt 0 ]; then shift; fi
 if [ "$cmd" = "start" ]; then
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     {
-        for _f in "$REPO_DIR/projects/00-container/run.sh" \
-                  "$REPO_DIR/projects/00-container/manager.js" \
-                  "$REPO_DIR/projects/00-container/package.json"; do
+        for _f in "$REPO_DIR/projects/node-project/run.sh" \
+                  "$REPO_DIR/projects/node-project/manager.js" \
+                  "$REPO_DIR/projects/node-project/package.json"; do
             if [ -f "$_f" ]; then sha256sum "$_f"; fi
         done
     } | sha256sum | awk '{print $1}' > "$STATE_DIR/run-supervisor.sha256" 2>/dev/null || true

@@ -1,11 +1,11 @@
-# 00-container — Process Manager Native (Node.js + npm, Tanpa Podman / Image)
+# node-project — Process Manager Native (Node.js + npm, Tanpa Podman / Image)
 
-`system-server` menjalankan supervisor `projects/00-container` (`run.sh` → `node manager.js start`).
+`system-server` menjalankan supervisor `projects/node-project` (`run.sh` → `node manager.js start`).
 Tidak ada **Podman**, **Docker daemon**, maupun build/import container image tambahan.
 Semua subfolder di sini dijalankan langsung sebagai proses native di Ubuntu Jammy / host.
 
 ```
-projects/00-container/
+projects/node-project/
 ├── package.json         # npm scripts: start, restart, reload, stop, status, logs
 ├── manager.js           # process manager native zero-dependency (Node.js >= 18)
 ├── run.sh               # wrapper kompatibel untuk supervisor.sh & CLI
@@ -28,7 +28,7 @@ projects/00-container/
 
 ## Perintah npm (Restart / Kelola Mudah)
 
-Bisa dijalankan dari root repo maupun dari `projects/00-container/`:
+Bisa dijalankan dari root repo maupun dari `projects/node-project/`:
 
 ```bash
 npm run status                 # lihat status semua proyek (PID, port, route, command)
@@ -43,7 +43,7 @@ npm stop                       # hentikan manager dan semua proses anak
 
 ## Menambah Proyek Baru
 
-1. Buat subfolder baru di `projects/00-container/<nama-proyek>/` (huruf kecil, angka, `-`, `_`).
+1. Buat subfolder baru di `projects/node-project/<nama-proyek>/` (huruf kecil, angka, `-`, `_`).
 2. Tambahkan `project.env` opsional, contoh:
    ```env
    PORT=3005

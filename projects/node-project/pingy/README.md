@@ -1,4 +1,4 @@
-# Node SSH Pinggy — proyek `pingy` di 00-container
+# Node SSH Pinggy — proyek `pingy` di node-project
 
 Tunnel manager & CLI **Node.js zero-dependency** untuk expose layanan lokal (seperti **Termux SSH :8022**, OpenSSH `:22`, HTTP `:8080`, atau TLS) melalui reverse SSH **Pinggy** (`a.pinggy.io`).
 

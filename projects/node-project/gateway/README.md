@@ -10,7 +10,7 @@ dijalankan standalone). Gateway ini memasangnya di rute `/oc` pada port
 hanya melayani UI dari root.
 
 ```
-projects/00-container/gateway/
+projects/node-project/gateway/
 ├── main.py            # gateway stdlib saja: python3 main.py
 ├── README.md
 └── opencode/
@@ -37,7 +37,7 @@ Otomatis saat container start (setelah repo sync), atau manual:
 ```bash
 curl -s -X POST http://localhost:8000/repo/run \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"project":"projects/00-container/gateway"}'
+  -d '{"project":"projects/node-project/gateway"}'
 ```
 
 Env: `GATEWAY_HOST` (default `0.0.0.0`), `GATEWAY_PORT` (default `5055`),

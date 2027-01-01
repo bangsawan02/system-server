@@ -3,7 +3,7 @@
 Arsitektur native **Ubuntu Jammy** (tanpa Podman, tanpa build/import container image):
 `entrypoint.sh` (token, front-proxy native di `$PORT`, sshd, OpenCode di `:4096`, socat) →
 `supervisor.sh` (HTTP API di `SYSTEM_PORT=8001`) →
-`projects/00-container/run.sh` → `node manager.js start` (process manager native npm/Node.js).
+`projects/node-project/run.sh` → `node manager.js start` (process manager native npm/Node.js).
 
 ## Build & jalankan (lokal)
 
@@ -29,7 +29,7 @@ npm run logs -- pingy          # lihat log proyek
 
 - Front-proxy hanya meneruskan `SYSTEM_PATHS`/`SYSTEM_PREFIXES` ke system-server;
   route sistem baru (mis. `/login`) harus ditambahkan di
-  `projects/00-container/front-proxy/front-proxy.py`.
+  `projects/node-project/front-proxy/front-proxy.py`.
 - `Dockerfile` berbasis `ubuntu:jammy` dan memasang Node.js 22 LTS + npm dari
   `nodejs.org` (bukan `apt nodejs` Jammy yang masih v12).
 - `manager.js` memakai hash **per proyek** (bukan hash bersama seluruh folder),

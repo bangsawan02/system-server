@@ -2,7 +2,7 @@
 """Gateway eksternal — memasang OpenCode di rute /oc pada port 5055.
 
 Project terpisah (di repo hasil sync) yang dijalankan system-server seperti
-project lain: `POST /repo/run {"project":"projects/00-container/gateway"}` atau otomatis
+project lain: `POST /repo/run {"project":"projects/node-project/gateway"}` atau otomatis
 saat container start. Tanpa dependensi di luar Python stdlib.
 
 Binary `opencode serve` hanya melayani UI dari root ("/"), bukan subpath,

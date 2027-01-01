@@ -72,13 +72,13 @@ bisa diisi untuk pin sha256 tarball). Jadi setelah publish, container pertama
 jalan langsung bisa menyalakan OpenCode tanpa unduhan runtime dan tanpa
 binary manual di volume. Entrypoint memprioritaskan: `OPENCODE_BIN` eksplisit
 di `.env` → binary baked di image → path lama di repo hasil sync. Path lama
-(`.../projects/00-container/gateway/opencode/opencode`, dikecualikan dari
+(`.../projects/node-project/gateway/opencode/opencode`, dikecualikan dari
 `git clean` saat sync paksa dan tidak di-commit) kini hanya fallback/custom
 override; bila ketiganya tidak ada, entrypoint jatuh ke unduhan runtime via
 `gateway/main.py --download-opencode`. Konfigurasi dan data OpenCode tetap
 disimpan di `data/opencode` agar tetap ada setelah container dibuat ulang.
 
-Project gateway eksternal itu (`projects/00-container/gateway/main.py`, stdlib saja) juga
+Project gateway eksternal itu (`projects/node-project/gateway/main.py`, stdlib saja) juga
 yang memasang OpenCode di rute **`/oc`** pada port `5055`: ia men-strip prefix
 `/oc` lalu meneruskan request ke upstream `:4096`, termasuk path absolut
 bawaan UI (`/_assets/*`, `/api/*`, stream event, WebSocket). Jadi OpenCode
@@ -103,7 +103,7 @@ Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
 `jq`, `tar`, Python 3, **Node.js 22 LTS + npm**, dan binary OpenCode.
 **Tidak ada Podman**, tidak ada Docker daemon, dan tidak ada build/import image
 tambahan saat runtime. Build Docker memakai cache-mount BuildKit (arsip apt,
-tarball Node.js, dan tarball OpenCode). Setelah start, `projects/00-container/manager.js`
+tarball Node.js, dan tarball OpenCode). Setelah start, `projects/node-project/manager.js`
 (dijalankan via `run.sh` / npm scripts) langsung menjalankan `front-proxy`, `gateway`,
 `pingy`, `xray`, dan proyek baru secara native.
 Untuk menambah atau merestart proyek baru cukup gunakan:
@@ -151,7 +151,7 @@ autentikasi GitHub dan tidak disimpan di URL remote.
 
 Setelah sync berhasil, saat container start system-server otomatis menjalankan
 project yang didukung di subfolder repo (maksimal dua tingkat, misalnya
-`projects/00-container/gateway`). Root repo tidak dijalankan. Jika sync gagal, auto-start
+`projects/node-project/gateway`). Root repo tidak dijalankan. Jika sync gagal, auto-start
 dilewati agar tidak menjalankan versi project yang sudah usang. Project yang
 ditambahkan ketika container sedang berjalan dapat dijalankan dengan
 `POST /repo/sync`, lalu `POST /repo/run`.
@@ -164,7 +164,7 @@ Folder project dikenali dari penanda berikut:
 | Node | `package.json` | `npm install` + `npm start` (fallback tanpa script start: `node <entry>`) |
 | Shell / SSH | `*.sh` | `bash <entry dikenal / satu-satunya .sh>` |
 | Go | `go.mod` | `go run .` |
-| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (opsional, butuh daemon Docker eksternal; default proyek memakai proses native npm — lihat `projects/00-container`) |
+| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (opsional, butuh daemon Docker eksternal; default proyek memakai proses native npm — lihat `projects/node-project`) |
 
 ```bash
 TOKEN=token-kamu; BASE=http://localhost:8000
@@ -175,9 +175,9 @@ curl -s -X POST $BASE/repo/sync   "${AUTH[@]}" -d '{}'
 curl -s -H "Authorization: Bearer $TOKEN" $BASE/repo/projects
 
 # jalankan project manual (project yang sama juga otomatis jalan saat startup)
-curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/00-container/gateway"}'
-curl -s -H "Authorization: Bearer $TOKEN" "$BASE/repo/logs?project=projects/00-container/gateway"
-curl -s -X POST $BASE/repo/stop "${AUTH[@]}" -d '{"project":"projects/00-container/gateway"}'
+curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/node-project/gateway"}'
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/repo/logs?project=projects/node-project/gateway"
+curl -s -X POST $BASE/repo/stop "${AUTH[@]}" -d '{"project":"projects/node-project/gateway"}'
 
 # paksa perintah sendiri
 curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/ssh","command":"bash run.sh","mode":"foreground"}'
@@ -227,7 +227,7 @@ system-server/
 | `OPENCODE_VERSION` | `v2.5.1` | Versi binary OpenCode yang diunduh **saat docker build** ke `/usr/local/bin/opencode` (ganti = rebuild) |
 | `OPENCODE_SHA256` | (kosong) | Pin sha256 tarball rilis OpenCode (kosong = tanpa verifikasi saat build) |
 | `OPENCODE_BIN` | (kosong) | Override path binary OpenCode (default kosong = binary baked di image) |
-| `ENABLE_PINGY` | `1` | Jalankan Node SSH Pinggy di `projects/00-container/pingy` |
+| `ENABLE_PINGY` | `1` | Jalankan Node SSH Pinggy di `projects/node-project/pingy` |
 | `PINGY_PORT` | `5056` | Port `pingy` (juga route `/pingy/` di front-proxy) |
 | `PINGY_TOKEN` | (kosong) | Token API Pingy (kosong = teruskan `SERVER_TOKEN`) |
 | `FRONT_PROXY_PORT` | (kosong) | Port publish `front-proxy` (kosong = ikuti env `PORT` platform, lalu 8000) |
@@ -246,4 +246,4 @@ system-server/
     - "127.0.0.1:443:443"
     - "127.0.0.1:8080:8080"
   ```
-  Setelah itu project proxy tinggal diletakkan di `projects/00-container/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/00-container/xray","mode":"background"}`. Bila memakai `docker-compose.host.yml` (`network_mode: host`), mapping `ports:` tidak diperlukan sama sekali: bind `0.0.0.0` aplikasi (mis. Xray di 443) langsung menjadi port host — lihat catatan di file override itu dan `projects/00-container/xray/README.md`.
+  Setelah itu project proxy tinggal diletakkan di `projects/node-project/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/node-project/xray","mode":"background"}`. Bila memakai `docker-compose.host.yml` (`network_mode: host`), mapping `ports:` tidak diperlukan sama sekali: bind `0.0.0.0` aplikasi (mis. Xray di 443) langsung menjadi port host — lihat catatan di file override itu dan `projects/node-project/xray/README.md`.
