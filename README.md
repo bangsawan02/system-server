@@ -147,7 +147,11 @@ curl -s -X POST $BASE/run -H "Authorization: Bearer $TOKEN" \
 System server otomatis men-sync repo
 `https://github.com/bangsawan02/system-server.git` branch `main` ke
 `/workspace/system-server-repo` setiap container start, lalu bisa menjalankan
-project di dalamnya. URL, branch, path, dan perilaku sync dikunci di image.
+project di dalamnya. Default URL/branch ada di `repo-sync.sh` dan bisa
+di-override lewat `.env` (`SYSTEM_REPO_URL`, `SYSTEM_REPO_BRANCH`,
+`SYSTEM_REPO_DIR`). Untuk menjalankan kode dari checkout lokal, mount repo ini
+(docker-compose sudah memetakan `./:/src:ro`) lalu set
+`SYSTEM_REPO_URL=file:///src` — berguna saat tidak ada akses push ke GitHub.
 Untuk repo privat, isi `GH_TOKEN` di `.env`; token hanya digunakan untuk
 autentikasi GitHub dan tidak disimpan di URL remote.
 
