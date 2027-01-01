@@ -101,7 +101,8 @@ WORKDIR /app
 COPY supervisor.sh /app/supervisor.sh
 COPY entrypoint.sh /entrypoint.sh
 COPY repo-sync.sh /app/repo-sync.sh
-COPY front-proxy.py /app/front-proxy.py
+# front-proxy bukan lagi file image: ia project container ss-front-proxy di
+# projects/00-container/front-proxy (repo hasil sync), dijalankan supervisor.
 
 RUN chmod +x /entrypoint.sh /app/supervisor.sh /app/repo-sync.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \

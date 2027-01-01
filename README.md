@@ -218,6 +218,7 @@ system-server/
 | `ENABLE_PINGY` | `1` | Jalankan Pingy Lite sebagai container `ss-pingy` di 00-container |
 | `PINGY_PORT` | `5056` | Port container `ss-pingy` (juga route `/pingy/` di front-proxy) |
 | `PINGY_TOKEN` | (kosong) | Token API Pingy (kosong = teruskan `SERVER_TOKEN`) |
+| `FRONT_PROXY_PORT` | (kosong) | Port publish container `ss-front-proxy` (kosong = ikuti env `PORT` platform, lalu 8000) |
 
 ## Troubleshooting
 

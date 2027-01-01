@@ -34,7 +34,7 @@ services:
       - label=disable
 
     ports:
-      - "127.0.0.1:8000:8000"      # HTTP API system server
+      - "127.0.0.1:8000:8000"      # ss-front-proxy (port publish; bind aplikasi ke 0.0.0.0:$PORT/8000)
       - "127.0.0.1:2222:22"        # SSH (openssh bawaan)
       - "127.0.0.1:5055:5055"      # Gateway project (bind aplikasi ke 0.0.0.0:5055)
       - "127.0.0.1:5056:5056"      # Pingy project/ss-pingy (bind aplikasi ke 0.0.0.0:5056)
@@ -83,6 +83,8 @@ services:
       PINGY_PORT: "${PINGY_PORT:-5056}"
       PINGY_TOKEN: "${PINGY_TOKEN:-}"
       ROUTES_FILE: "/data/container-runtime/routes.json"
+      # Port publish ss-front-proxy (kosong = ikuti env PORT platform, lalu 8000)
+      FRONT_PROXY_PORT: "${FRONT_PROXY_PORT:-}"
       MIN_MEM_MB: "1024"
 
     volumes:

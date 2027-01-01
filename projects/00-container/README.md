@@ -21,12 +21,17 @@ projects/00-container/
 │   ├── Containerfile
 │   ├── config.example.json
 │   └── .gitignore
-└── pingy/                 # -> container ss-pingy (Pingy Lite report :5056)
-    ├── pingy.js           #   server satu file, tanpa dependensi npm
+├── pingy/                 # -> container ss-pingy (Pingy Lite report :5056)
+│   ├── pingy.js           #   server satu file, tanpa dependensi npm
+│   ├── Containerfile
+│   ├── project.env        #   ROUTE=1 (route /pingy/ di front-proxy)
+│   ├── README.md
+│   ├── .containerignore
+│   └── .gitignore
+└── front-proxy/           # -> container ss-front-proxy (port publish :8000/PORT)
+    ├── front-proxy.py     #   proxy satu port publish (dulu proses native entrypoint)
     ├── Containerfile
-    ├── README.md
-    ├── .containerignore
-    └── .gitignore
+    └── project.env        #   PORT=8000 (fallback; PORT platform didahulukan)
 ```
 
 ## OpenCode SENGAJA Tetap di Luar Podman
@@ -48,12 +53,13 @@ proxy native sebelumnya.
 | `ss-gateway` | `localhost/ss-gateway` dari `gateway/Containerfile` (`python:3-slim` + `main.py`) | 5055 (host) | — |
 | `ss-xray` | `localhost/ss-xray` dari `xray/Containerfile` (`python:3-slim` + `run.sh`) | 443 (host) | `/data/xray`, `/data/toolchains/xray` |
 | `ss-pingy` | `localhost/ss-pingy` dari `pingy/Containerfile` (`node:22-alpine` + `pingy.js`) | 5056 (host) | — |
+| `ss-front-proxy` | `localhost/ss-front-proxy` dari `front-proxy/Containerfile` (`python:3-slim` + `front-proxy.py`) | 8000/`PORT` (publish) | `/data/container-runtime` (ro, routes.json) |
 
 Semuanya `--network host` (+ `--cgroups=disabled` hanya bila terdeteksi
 gVisor), jadi port & alamat yang terlihat dari luar identik dengan
 proses native sebelumnya. Supervisor memeriksa container tiap 5 detik:
 yang belum jalan dinyalakan lagi (image di-build hanya bila belum ada).
-Log container: `podmanw logs ss-gateway|ss-xray|ss-pingy` (helper di
+Log container: `podmanw logs ss-gateway|ss-xray|ss-pingy|ss-front-proxy` (helper di
 `/data/container-runtime/bin/podmanw`). Berhenti permanen:
 `/repo/stop projects/00-container` menghentikan supervisor **beserta**
 container-containernya; atau set `ENABLE_PROJECT_CONTAINERS=0`.
@@ -106,8 +112,11 @@ dipulihkan dengan `AUTO_RUN_ALL_PROJECTS=1` di env image/entrypoint.
 - Storage podman persisten di `/data/containers/storage`; helper
   (`podmanw`, `env.sh`) ditulis ulang setiap boot ke
   `/data/container-runtime/`.
-- Kegagalan runtime bersifat non-fatal: system-server, front-proxy, dan
-  OpenCode native tetap naik seperti biasa.
+- Kegagalan runtime bersifat non-fatal bagi proses native: supervisor.sh
+  (internal :8001) dan OpenCode native tetap naik seperti biasa. Front-proxy
+  kini container di supervisor ini, jadi port publish ikut mati/hidup
+  bersama Podman + supervisor — konsekuensi yang disengaja dari model
+  “supervisor adalah VPS yang menjalankan container project”.
 
 ## Jalur Dockerd Eksperimen (default mati)
 

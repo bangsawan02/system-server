@@ -211,13 +211,14 @@ socat "TCP-LISTEN:${SYSTEM_PORT:-8001},bind=127.0.0.1,fork,reuseaddr" \
     EXEC:/app/supervisor.sh &
 SOCAT_PID=$!
 
-# --- 7) Front-proxy di port publish: /oc -> gateway:5055, lainnya -> system-server internal ---
-echo "[entrypoint] Menjalankan front-proxy di port publish ${PORT:-8000} (supervisor)"
-FRONT_PORT="${PORT:-8000}" SYSTEM_PORT="${SYSTEM_PORT:-8001}" GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
-python3 /app/front-proxy.py &
-FRONT_PID=$!
+# --- 7) Front-proxy: container ss-front-proxy di 00-container -------------------
+# Port publish (${PORT:-8000}) kini dipegang container ss-front-proxy
+# (projects/00-container/front-proxy, network host) yang dibangun dan
+# diawasi supervisor 00-container — entrypoint tidak lagi menjalankannya
+# sebagai proses native. Selama supervisor/container belum naik, port
+# publish belum dilayani (request masuk akan gagal sesaat).
 
-trap 'kill "$SOCAT_PID" "$FRONT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
+trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
 
 while kill -0 "$SOCAT_PID" 2>/dev/null; do
   if [ "$OPENCODE_WANTED" = "1" ] && { [ -z "$OPENCODE_PID" ] || ! kill -0 "$OPENCODE_PID" 2>/dev/null; }; then
@@ -232,13 +233,6 @@ while kill -0 "$SOCAT_PID" 2>/dev/null; do
       OPENCODE_PID=""
       sleep 5
     fi
-  fi
-  if ! kill -0 "$FRONT_PID" 2>/dev/null; then
-    echo "[entrypoint] front-proxy berhenti, mencoba restart ..."
-    FRONT_PORT="${PORT:-8000}" SYSTEM_PORT="${SYSTEM_PORT:-8001}" GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
-    python3 /app/front-proxy.py &
-    FRONT_PID=$!
-    sleep 2
   fi
   sleep 2
 done

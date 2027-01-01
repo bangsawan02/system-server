@@ -11,6 +11,7 @@
 #   - ss-gateway : proxy /oc (:5055) -> opencode native (127.0.0.1:4096)
 #   - ss-xray    : proxy Xray (:443, host network)
 #   - ss-pingy   : Pingy Lite report website (:5056, host network)
+#   - ss-front-proxy : front-proxy port publish (:8000/PORT, host network)
 # Project container baru cukup tambah subfolder di projects/00-container/
 # berisi Containerfile (+ project.env opsional: PORT=, ROUTE=1, ROUTE_PATH=,
 # ENABLE=0); supervisor menemukannya otomatis pada pemeriksaan berikutnya.
@@ -217,14 +218,17 @@ container_running() {
     [ "$("$PODMANW" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]
 }
 build_image_if_missing() { # tag context containerfile
-    local tag="$1" ctx="$2" cf="$3" iso="" now last
+    local tag="$1" ctx="$2" cf="$3" iso="" now last stamp
     "$PODMANW" image exists "$tag" 2>/dev/null && return 0
     # Guardrail OOM + anti-spam: build paling sering satu kali per 5 menit
-    # per percobaan; build ditolak bila MemAvailable di bawah ambang.
-    last="$(cat "$STATE_DIR/last-build-attempt" 2>/dev/null || echo 0)"
+    # per image (stamp terpisah per tag, agar build pertama beberapa
+    # container di boot yang sama tidak saling mengunci); build ditolak
+    # bila MemAvailable di bawah ambang.
+    stamp="$STATE_DIR/last-build-attempt-$(printf '%s' "$tag" | tr '/:' '--')"
+    last="$(cat "$stamp" 2>/dev/null || echo 0)"
     now="$(date +%s)"
     [ $((now - last)) -lt 300 ] && { log "build $tag dilewati (percobaan <5 menit lalu)"; return 1; }
-    printf '%s' "$now" > "$STATE_DIR/last-build-attempt" 2>/dev/null || true
+    printf '%s' "$now" > "$stamp" 2>/dev/null || true
     if ! mem_ok; then log "build $tag DITOLAK: MemAvailable $(mem_available_mb) MB < $MIN_MEM_MB MB"; return 1; fi
     [ -f "$STATE_DIR/cgroups-disabled" ] && iso="--isolation chroot"
     log "build image $tag dari $ctx"
@@ -264,6 +268,10 @@ ensure_one_project_container() { # dir project
     upper="$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')"
     portenv="${upper}_PORT"; envport="${!portenv:-}"
     case "$envport" in ''|*[!0-9]*) envport="";; esac
+    if [ -z "$envport" ] && [ "$name" = "front-proxy" ]; then
+        # Port publish platform (PORT) didahulukan di atas project.env.
+        case "${PORT:-}" in ''|*[!0-9]*) ;; *) envport="$PORT";; esac
+    fi
     port="${envport:-$META_PORT}"
     if [ -z "$port" ]; then
         case "$name" in
@@ -299,6 +307,10 @@ ensure_one_project_container() { # dir project
             mkdir -p /data/xray /data/toolchains/xray 2>/dev/null || true
             runargs+=(-e XRAY_DATA_DIR=/data/xray -e TOOLCHAIN_DIR=/data/toolchains \
                       -v /data/xray:/data/xray -v /data/toolchains/xray:/data/toolchains/xray);;
+        front-proxy)
+            runargs+=(-e FRONT_PORT="$port" -e GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
+                      -e SYSTEM_PORT="${SYSTEM_PORT:-8001}" -e ROUTES_FILE="$STATE_DIR/routes.json" \
+                      -v "$STATE_DIR:$STATE_DIR:ro");;
     esac
     log "menjalankan container $name (port $port)"
     "$PODMANW" run -d --name "$cname" "${runargs[@]}" \
