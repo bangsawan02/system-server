@@ -14,7 +14,8 @@ projects/node-project/
 ├── gateway/             # proxy OpenCode /oc (:5055)
 ├── pingy/               # Host Tunnel (pengganti Pinggy, listen langsung di host ini) (:5056, ROUTE=1 -> /pingy/)
 ├── xray/                # Xray VLESS+REALITY (:443)
-└── opencode-backup/     # Backup/restore otomatis DB OpenCode ke GitHub (:5057, ROUTE=1 -> /opencode-backup/)
+├── opencode-backup/     # Backup/restore otomatis DB OpenCode ke GitHub (:5057, ROUTE=1 -> /opencode-backup/)
+└── xray-client/         # Klien Xray lokal: proxy HTTP/SOCKS loopback ke server xray (:5058 status loopback, proxy 127.0.0.1:18080/18082)
 ```
 
 ## Layanan Bawaan
@@ -27,6 +28,7 @@ projects/node-project/
 | `pingy` | `npm start` (`node pingy.js --serve`) | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy`; tunnel publiknya host ini sendiri (`TUNNEL_PUBLIC_HOST`), bukan Pinggy eksternal |
 | `xray` | `npm start` (`sh run.sh`) | `443` | Config/key tetap persisten di `/data/xray` |
 | `opencode-backup` | `npm start` (`node backup.js serve`) | `5057` | Snapshot online `opencode.db` berkala → push ke repo GitHub privat terpisah (default `<owner>/opencode-backup`); restore lewat tombol di dashboard project ini (proses OpenCode berhenti sesaat lalu nyala lagi, container tidak restart). Lihat `opencode-backup/README.md` |
+| `xray-client` | `npm start` (`node main.js serve`) | `5058` (status, loopback) + `18080`/`18082` | Klien Xray: HTTP/SOCKS proxy di `127.0.0.1` menuju server project `xray` (link dari `/data/xray/client.txt`); request project lain bisa dilewatkan lewat sini (`HTTPS_PROXY=http://127.0.0.1:18080`). Tanpa ROUTE (loopback saja). Lihat `xray-client/README.md` |
 
 ## Perintah npm (Restart / Kelola Mudah)
 

@@ -47,6 +47,11 @@ npm run logs -- pingy          # lihat log proyek
   gabungan `run.sh`, `manager.js`, dan `package.json`.
 - Tanpa akses push ke GitHub: set `SYSTEM_REPO_URL=file:///src` di `.env`
   (compose memount `./:/src:ro`) supaya project dijalankan dari checkout lokal.
+- Proxy keluar satu host ditangani project `xray-client`: HTTP/SOCKS
+  di `127.0.0.1:18080/18082` menuju server Xray project `xray` (link
+  dari `/data/xray/client.txt`). Inbound-nya wajib tetap loopback
+  (bind non-loopback = open relay); config hasil generate hanya di
+  `/data/xray-client/config.json`, jangan commit.
 - Backup DB OpenCode ke GitHub ditangani project `opencode-backup`
   (snapshot online berkala ke repo privat terpisah di clone
   `/data/opencode-backup`, **bukan** ke repo ini — repo ini di-reset-hard

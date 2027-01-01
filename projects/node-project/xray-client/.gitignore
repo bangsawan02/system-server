@@ -1,0 +1,10 @@
+# Config hasil generate + rahasia hidup di /data/xray-client (volume
+# persisten), BUKAN di folder project. Baris berikut pengaman supaya
+# config berisi UUID/REALITY key tidak pernah ter-commit ke repo kode.
+node_modules/
+config.json
+client.txt
+state.json
+settings.json
+*.log
+xray/
