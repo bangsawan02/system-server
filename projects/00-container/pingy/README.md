@@ -15,7 +15,7 @@ sebagai container Podman `ss-pingy` yang dibangun dan diawasi supervisor
 | Port | `5056` (env `PINGY_PORT`), network host |
 | Akses langsung | `http://localhost:5056/` di host (mode bridge: mapping loopback di `docker-compose.yml`) |
 | Akses publish satu port | `http://<host>:8000/pingy/` lewat `front-proxy.py` (prefix di-strip) |
-| Login | `PINGY_TOKEN` adalah password login gate (`/login`, cookie sesi HttpOnly) — supervisor meneruskan `SERVER_TOKEN` bila `PINGY_TOKEN` kosong. Token di URL (`?token=`) tidak didukung; klien API memakai header `x-pingy-token` |
+| Login | `PINGY_TOKEN` adalah password login gate (`/login`, cookie sesi HttpOnly, logout via POST, rate-limit percobaan) — supervisor meneruskan `SERVER_TOKEN` bila `PINGY_TOKEN` kosong. Token di URL (`?token=`) tidak didukung; klien API memakai header `x-pingy-token` |
 | Matikan | `ENABLE_PINGY=0` (dan `ENABLE_PROJECT_CONTAINERS=0` mematikan semua container project) |
 
 ## API

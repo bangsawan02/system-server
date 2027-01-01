@@ -572,6 +572,22 @@ async function serve(opts) {
     if (c.pingy_session && safeEqual(c.pingy_session, sessionValue(token))) return true;
     return safeEqual(req.headers['x-pingy-token'] || '', token);
   };
+  const loginFails = new Map();
+  const loginBlocked = (req) => {
+    const ip = req.socket.remoteAddress || '';
+    const e = loginFails.get(ip);
+    if (!e) return false;
+    if (Date.now() - e.first > 60000) { loginFails.delete(ip); return false; }
+    return e.count >= 5;
+  };
+  const loginRecord = (req, ok) => {
+    const ip = req.socket.remoteAddress || '';
+    if (ok) { loginFails.delete(ip); return; }
+    const t = Date.now();
+    const e = loginFails.get(ip);
+    if (!e || t - e.first > 60000) loginFails.set(ip, {count: 1, first: t});
+    else e.count++;
+  };
   const server = http.createServer(async (req, res) => {
     try {
       const u = new URL(req.url, 'http://x');
@@ -579,13 +595,18 @@ async function serve(opts) {
       if (u.pathname === '/login') {
         if (!token) return redirect(res, './');
         if (req.method === 'POST') {
+          if (loginBlocked(req)) return send(res, 429, loginPage('Terlalu banyak percobaan login. Coba lagi nanti.'), 'text/html');
           const pw = new URLSearchParams(await readBody(req)).get('password') || '';
-          if (safeEqual(pw, token)) return redirect(res, './', sessionCookie(req, sessionValue(token), 604800));
+          if (safeEqual(pw, token)) { loginRecord(req, true); return redirect(res, './', sessionCookie(req, sessionValue(token), 604800)); }
+          loginRecord(req, false);
           return send(res, 401, loginPage('Password salah.'), 'text/html');
         }
         return send(res, 200, loginPage(), 'text/html');
       }
-      if (u.pathname === '/logout') return redirect(res, './login', sessionCookie(req, '', 0));
+      if (u.pathname === '/logout') {
+        if (req.method !== 'POST') return send(res, 405, {error: 'logout harus POST'});
+        return redirect(res, './login', sessionCookie(req, '', 0));
+      }
       if (u.pathname === '/help') return send(res, 200, HELP_PAGE, 'text/html');
       if (u.pathname === '/') {
         if (token && !authed(req)) return redirect(res, './login');

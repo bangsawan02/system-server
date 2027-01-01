@@ -25,6 +25,19 @@ case "$PORT" in ''|*[!0-9]*) PORT=8000;; esac
 case "$MAX_BODY_MB" in ''|*[!0-9]*) MAX_BODY_MB=64;; esac
 case "$MAX_OUTPUT_CHARS" in ''|*[!0-9]*) MAX_OUTPUT_CHARS=200000;; esac
 
+# Toolchain cache di /data/toolchains persisten lintas cold restart: taruh
+# bin yang sudah terunduh di depan PATH agar node/go langsung ditemukan
+# oleh /exec dan custom command tanpa unduhan ulang (image ramping tidak
+# lagi membakar Node.js).
+_nmaj="${NODE_VERSION:-22}"; _nmaj="${_nmaj%%.*}"
+for _tc in "$TOOLCHAIN_DIR"/node/v"${_nmaj}".*/bin "$TOOLCHAIN_DIR"/node/*/bin; do
+    if [ -x "$_tc/node" ]; then PATH="$_tc:$PATH"; break; fi
+done
+for _tc in "$TOOLCHAIN_DIR"/go/*/go/bin; do
+    if [ -x "$_tc/go" ]; then PATH="$_tc:$PATH"; break; fi
+done
+export PATH
+
 # --- Helpers ----------------------------------------------------------------
 log() { printf '[system-server] %s\n' "$*" >&2; }
 json_escape() { jq -Rsn -r '[inputs] | join("") | @json' | sed 's/^"//; s/"$//'; }
@@ -156,10 +169,16 @@ ensure_runtime() {
     local m a vs d cur w gv tmpf
     case "$1" in
         python|python3)
-            runtime_installed python && python_venv_ok && return 0
+            # $2 = "venv" hanya bila pemanggil benar-benar membuat .venv
+            # (resolve project Python); /run & custom command cukup interpreter.
+            if [ "${2:-}" = "venv" ]; then
+                runtime_installed python && python_venv_ok && return 0
+            else
+                runtime_installed python && return 0
+            fi
             [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
             [ "$ALLOW_PACKAGE_INSTALL" = "1" ] || return 1
-            log "Install Python + venv/pip (on-demand)..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 && runtime_installed python && python_venv_ok;;
+            log "Install Python + venv/pip (on-demand)..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 && runtime_installed python && { [ "${2:-}" != "venv" ] || python_venv_ok; };;
         pip)
             runtime_installed pip && return 0
             [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
@@ -432,7 +451,7 @@ resolve_project_command() {
             PROJECT_RUN_COMMAND="npm install --no-audit --no-fund && node $entry"
         fi
     elif is_python_project "$d"; then
-        ensure_runtime python || return 1
+        ensure_runtime python venv || return 1
         entry="$(find_entry "$d" python)" || entry=""
         [ -n "$entry" ] || { log "entry Python tidak ditemukan di $d"; return 1; }
         printf -v entry '%q' "$entry"
@@ -654,7 +673,7 @@ handle() {
             case "$REQ_PATH" in
                 /healthz|/health) send_json 200 '{"status":"ok","name":"system-server","version":"shell-1.0.0"}';;
                 /login) login_page 200 ;;
-                /logout) send_redirect "/login" "ss_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0" ;;
+                /logout) send_error 405 "logout harus POST" ;;
                 /)
                     local html hn upst upfmt loadavg meminfo diskws
                     hn="$(hostname 2>/dev/null || echo '-')"
@@ -689,7 +708,7 @@ button:disabled{opacity:0.6;cursor:not-allowed}
 </head>
 <body>
 <h1>System Server</h1>
-<p class="auth-note">Kredensial sesi/token: <code>TOKEN_PLACEHOLDER</code> · <a href="/logout">Logout</a></p>
+<p class="auth-note">Kredensial sesi/token: <code>TOKEN_PLACEHOLDER</code> · <form method="post" action="/logout" style="display:inline"><button type="submit" style="padding:2px 10px;font-size:13px">Logout</button></form></p>
 <table>
 <tr><th>Nama</th><td>system-server</td></tr>
 <tr><th>Versi</th><td>shell-1.0.0</td></tr>
@@ -888,13 +907,28 @@ HTMLEOF
             esac;;
         POST)
             case "$REQ_PATH" in
+                /logout)
+                    send_redirect "/login" "ss_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0";;
                 /login)
-                    local pw_raw pw
+                    local pw_raw pw _now _cnt=0 _first=0 _attfile _sec=""
                     pw_raw="$(printf '%s' "$BODY" | tr '&' '\n' | sed -n 's/^password=//p' | head -1)"
                     pw="$(percent_decode "${pw_raw//+/ }")"
-                    if [ "$ALLOW_NO_AUTH" = "1" ] || { [ -n "$TOKEN" ] && ct_equal "$pw" "$TOKEN"; }; then
-                        send_redirect "/" "ss_session=$(session_token); HttpOnly; Path=/; SameSite=Lax; Max-Age=604800"
+                    _attfile="$(dirname "$TOKEN_FILE")/.ss-login-attempts"
+                    _now="$(date +%s)"
+                    if [ -f "$_attfile" ]; then
+                        read _cnt _first < "$_attfile" || true
+                        case "${_cnt:-}" in ''|*[!0-9]*) _cnt=0;; esac
+                        case "${_first:-}" in ''|*[!0-9]*) _first=0;; esac
+                    fi
+                    if [ "$_cnt" -ge 5 ] && [ $((_now - _first)) -lt 60 ]; then
+                        login_page 429 "Terlalu banyak percobaan login. Coba lagi nanti."
+                    elif [ "$ALLOW_NO_AUTH" = "1" ] || { [ -n "$TOKEN" ] && ct_equal "$pw" "$TOKEN"; }; then
+                        rm -f "$_attfile"
+                        [ "$(get_header_val 'X-Forwarded-Proto')" = "https" ] && _sec="; Secure"
+                        send_redirect "/" "ss_session=$(session_token); HttpOnly; Path=/; SameSite=Lax; Max-Age=604800$_sec"
                     else
+                        if [ $((_now - _first)) -ge 60 ]; then _cnt=1; _first="$_now"; else _cnt=$((_cnt + 1)); fi
+                        printf '%s %s\n' "$_cnt" "$_first" > "$_attfile" 2>/dev/null || true
                         login_page 401 "Password salah."
                     fi;;
                 /exec)
@@ -990,6 +1024,16 @@ HTMLEOF
                     case "$pd" in "$repo_canon"/*) ;; *) send_error 400 "project di luar repo"; exit 0;; esac
                     [ -d "$pd" ] || { send_error 404 "project tidak ditemukan: $p"; exit 0; }
                     if [ -n "$c" ]; then
+                        # Custom command tetap di-ensure runtime-nya (image ramping
+                        # tidak membakar node/go): deteksi kata pertama perintah.
+                        local _cmd0 _cmd0base
+                        _cmd0="$(printf '%s' "$c" | sed 's/^[[:space:]]*//' | awk '{print $1}')"
+                        _cmd0base="$(basename "$_cmd0" 2>/dev/null)"
+                        case "$_cmd0base" in
+                            node|nodejs) ensure_runtime node || { send_error 502 "runtime node tidak tersedia"; exit 0; };;
+                            python|python3) ensure_runtime python || { send_error 502 "runtime python tidak tersedia"; exit 0; };;
+                            go) ensure_runtime go || { send_error 502 "runtime go tidak tersedia"; exit 0; };;
+                        esac
                         PROJECT_RUN_COMMAND="$c"
                         if [ "$m" = "background" ]; then
                             start_project_background "$p" "$pd"; rc=$?
@@ -1053,7 +1097,15 @@ HTMLEOF
 }
 
 if [ "${1:-}" = "--auto-run-projects" ]; then
-    auto_run_projects
+    # Kunci file: watchdog entrypoint & loop auto-sync bisa memanggil
+    # auto-run hampir bersamaan — yang kedua dilewati, bukan spawn dobel
+    # yang menimpa pidfile project.
+    if [ -n "${SYSTEM_REPO_DIR:-}" ]; then
+        mkdir -p "$SYSTEM_REPO_DIR/.system-server" 2>/dev/null || true
+        exec 9>"$SYSTEM_REPO_DIR/.system-server/auto-run.lock"
+        if ! flock -n 9; then log "auto-run lain sedang berjalan, dilewati"; exit 0; fi
+    fi
+    auto_run_projects; exit $?
 else
     read_request
     handle

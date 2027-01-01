@@ -213,7 +213,7 @@ start_podman() {
 
 # --- 6) Container project: subfolder 00-container (OpenCode tetap native) -----
 RUN_FLAGS=(--network host)
-declare -A PROJECT_ROUTES=() PROJECT_PORTS=() DESIRED_CONTAINERS=() SKIP_LOGGED=()
+declare -A PROJECT_ROUTES=() PROJECT_PORTS=() DESIRED_CONTAINERS=() SKIP_LOGGED=() APPLIED_SPECS=()
 container_running() {
     [ "$("$PODMANW" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]
 }
@@ -281,15 +281,26 @@ is_reserved_route() { # path; 0 bila path terlarang untuk route project
     return 1
 }
 
+register_route() { # route_path port
+    local rp="$1" pt="$2"
+    if [ -n "${PROJECT_ROUTES[$rp]:-}" ] && [ "${PROJECT_ROUTES[$rp]}" != "$pt" ]; then
+        log "peringatan: route $rp bentrok, menimpa port ${PROJECT_ROUTES[$rp]} -> $pt"
+    fi
+    PROJECT_ROUTES["$rp"]="$pt"
+}
+
 ensure_one_project_container() { # dir project
-    local dir="$1" name cname img port upper portenv envport tokenenv tokenval tokenhash route_path specfile spec stored ctxhash extras running
+    local dir="$1" name cname img port upper portenv envport tokenenv tokenval tokenhash route_path specfile spec stored ctxhash extras running route_eligible=0
     name="$(basename "$dir")"
     case "$name" in
         ''|*[!a-z0-9_-]*) log "nama project tidak valid, dilewati: $name"; return 0;;
     esac
     read_project_meta "$dir"
-    [ "$META_ENABLE" = "1" ] || return 0
-    if [ "$name" = "pingy" ] && [ "$ENABLE_PINGY" != "1" ]; then return 0; fi
+    if [ "$META_ENABLE" != "1" ]; then unset DESIRED_CONTAINERS[$name]; return 0; fi
+    if [ "$name" = "pingy" ] && [ "$ENABLE_PINGY" != "1" ]; then unset DESIRED_CONTAINERS[$name]; return 0; fi
+    # Desired sejak awal: kegagalan resolve port/config rusak TIDAK boleh
+    # membuat container yang sedang sehat dianggap yatim lalu dihapus.
+    DESIRED_CONTAINERS["$name"]=1
     upper="$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')"
     port="${upper}_PORT"; envport="${!port:-}"
     case "$envport" in ''|*[!0-9]*) envport="";; esac
@@ -304,10 +315,9 @@ ensure_one_project_container() { # dir project
             xray) port=443;;
             pingy) port=5056;;
             front-proxy) port=8000;;
-            *) log "project $name tidak punya PORT (env ${upper}_PORT / project.env PORT), dilewati"; return 0;;
+            *) log "project $name tidak punya PORT (env ${upper}_PORT / project.env PORT), dilewati — container lama (bila ada) dibiarkan"; return 0;;
         esac
     fi
-    DESIRED_CONTAINERS["$name"]=1
     if [ -n "${PROJECT_PORTS[$port]:-}" ] && [ "${PROJECT_PORTS[$port]}" != "$name" ]; then
         log "peringatan: port $port sudah dipakai project ${PROJECT_PORTS[$port]} — route $name tidak didaftarkan"
     else
@@ -318,10 +328,7 @@ ensure_one_project_container() { # dir project
             if is_reserved_route "$route_path"; then
                 log "peringatan: route $route_path adalah path terlarang (system/gateway), tidak didaftarkan"
             else
-                if [ -n "${PROJECT_ROUTES[$route_path]:-}" ] && [ "${PROJECT_ROUTES[$route_path]}" != "$port" ]; then
-                    log "peringatan: route $route_path bentrok, menimpa port ${PROJECT_ROUTES[$route_path]} -> $port"
-                fi
-                PROJECT_ROUTES["$route_path"]="$port"
+                route_eligible=1
             fi
         fi
     fi
@@ -362,10 +369,22 @@ ensure_one_project_container() { # dir project
     ctxhash="$(project_context_hash "$dir" "$name")"
     spec="$(printf '%s|%s|%s|%s|%s' "$name" "$port" "$tokenhash" "$ctxhash" "$extras" | sha256sum | awk '{print $1}')"
     specfile="$STATE_DIR/project-${name}.spec"
-    stored=""; [ -f "$specfile" ] && stored="$(cat "$specfile" 2>/dev/null)"
+    stored="${APPLIED_SPECS[$name]:-}"
+    if [ -z "$stored" ] && [ -f "$specfile" ]; then stored="$(cat "$specfile" 2>/dev/null)"; fi
     running=0; container_running "$cname" && running=1
-    if [ "$running" = "1" ] && [ "$stored" = "$spec" ]; then return 0; fi
-    if [ "$running" = "1" ] && [ -n "$stored" ] && [ "$stored" != "$spec" ]; then
+    if [ "$running" = "1" ] && [ "$stored" = "$spec" ]; then
+        [ "$route_eligible" = "1" ] && register_route "$route_path" "$port"
+        return 0
+    fi
+    [ -f "$dir/Containerfile" ] || { log "Containerfile $name tidak ada di $dir"; return 1; }
+    # Build DULU sebelum menyentuh container lama: bila build gagal/ditunda
+    # throttle, container yang sedang berjalan tetap melayani.
+    local force=0; [ "$stored" != "$spec" ] && force=1
+    if ! build_image_if_missing "$img" "$dir" "$dir/Containerfile" "$force"; then
+        log "build $name gagal/ditunda — container lama (bila ada) tetap berjalan"
+        return 1
+    fi
+    if [ "$running" = "1" ] && [ -n "$stored" ]; then
         log "spec $name berubah — recreate container"
     fi
     if container_exists "$cname"; then
@@ -374,19 +393,19 @@ ensure_one_project_container() { # dir project
     if port_listening "$port"; then
         if [ "${SKIP_LOGGED[$name]:-0}" != "1" ]; then
             log "container $name dilewati: port $port sudah dipakai proses native (transisi)"
-            SKIP_LOGGED["$name"]=1
+            SKIP_LOGGED[$name]=1
         fi
+        [ "$route_eligible" = "1" ] && register_route "$route_path" "$port"
         return 0
     fi
     SKIP_LOGGED["$name"]=0
-    [ -f "$dir/Containerfile" ] || { log "Containerfile $name tidak ada di $dir"; return 1; }
-    local force=0; [ "$stored" != "$spec" ] && force=1
-    build_image_if_missing "$img" "$dir" "$dir/Containerfile" "$force" || return 1
     log "menjalankan container $name (port $port)"
     "$PODMANW" run -d --name "$cname" "${runargs[@]}" \
         "$img" >>"$STATE_DIR/container.log" 2>&1 \
         || { log "gagal menjalankan $cname, lihat $STATE_DIR/container.log"; return 1; }
-    printf '%s\n' "$spec" > "$specfile" 2>/dev/null || true
+    APPLIED_SPECS["$name"]="$spec"
+    printf '%s\n' "$spec" > "$specfile" 2>/dev/null || log "peringatan: gagal menulis spec $name ke $specfile (spec diingat di memori proses ini)"
+    [ "$route_eligible" = "1" ] && register_route "$route_path" "$port"
     log "container $cname berjalan"
 }
 
@@ -407,9 +426,14 @@ write_routes_file() { # routes.json dibaca front-proxy; ditulis hanya bila berub
 ensure_project_containers() {
     [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
     PROJECT_ROUTES=(); PROJECT_PORTS=(); DESIRED_CONTAINERS=()
-    local d existing proj
+    local d existing proj _bn
     for d in "$REPO_DIR/projects/00-container"/*/; do
         [ -d "$d" ] || continue
+        # Folder yang ada (walau Containerfile-nya sesaat hilang di tengah
+        # sync) dianggap masih diinginkan agar containernya tidak dihapus
+        # rekonsiliasi; disable eksplisit dicabut lagi di ensure_one.
+        _bn="$(basename "$d")"
+        case "$_bn" in ''|*[!a-z0-9_-]*) ;; *) DESIRED_CONTAINERS["$_bn"]=1;; esac
         [ -f "$d/Containerfile" ] || continue
         ensure_one_project_container "${d%/}" || true
     done

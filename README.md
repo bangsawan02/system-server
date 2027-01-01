@@ -95,7 +95,7 @@ langsung di `http://localhost:4096/`.
 | File manager: tulis/upload | `POST /files/write`, `POST /files/upload?path=` (raw body) |
 | File manager: mkdir/delete | `POST /files/mkdir`, `POST /files/delete` |
 | **Sync repo & jalankan semua folder project** | `POST /repo/sync`, `GET /repo/projects`, `POST /repo/run`, `GET /repo/logs`, `POST /repo/stop` |
-| Dashboard browser | `GET /` (Accept: text/html) |
+| Dashboard browser | `GET /` (login gate `/login`, info sistem, tombol Sync + Jalankan) |
 
 Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
 `jq`, `tar`, Python 3 dasar, Podman, dan binary OpenCode. Node.js, pip/venv

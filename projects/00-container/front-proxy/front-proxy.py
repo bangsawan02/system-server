@@ -47,6 +47,7 @@ SYSTEM_PORT = int(os.environ.get("SYSTEM_PORT", "8001"))
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
 PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
 XRAY_PORT = int(os.environ.get("XRAY_PORT", "443"))
+MAX_BODY = int(os.environ.get("FRONT_MAX_BODY_MB", "64")) * 1024 * 1024
 ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes/routes.json")
 
 UPSTREAM_PREFIXES = (
@@ -281,6 +282,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise BadRequest("ukuran chunk tidak valid")
                 if size < 0:
                     raise BadRequest("ukuran chunk tidak valid")
+                if len(data) + size > MAX_BODY:
+                    raise PayloadTooLarge()
                 data += self._read_exact(size)
                 self._read_exact(2)
             return data
@@ -293,13 +296,15 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("Content-Length tidak valid")
         if length < 0:
             raise BadRequest("Content-Length tidak valid")
+        if length > MAX_BODY:
+            raise PayloadTooLarge()
         return self._read_exact(length) if length > 0 else b""
 
     def _is_upgrade(self):
         conn = (self.headers.get("Connection") or "").lower()
         return "upgrade" in conn and bool(self.headers.get("Upgrade"))
 
-    def _proxy(self, upstream_port):
+    def _proxy(self, upstream_port, header_timeout=120):
         if self._is_upgrade():
             self.close_connection = True
             try:
@@ -324,8 +329,11 @@ class Handler(BaseHTTPRequestHandler):
         if body or self.command in ("POST", "PUT", "PATCH"):
             headers.append(("Content-Length", str(len(body))))
 
-        conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
+        conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=10)
         try:
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(header_timeout)
             conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
             conn.putheader("Host", self.headers.get("Host", "127.0.0.1"))
             for key, value in headers:
@@ -468,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.path = "/oc" + pth + (("?" + parsed.query) if parsed.query else "")
             self._proxy(GATEWAY_PORT)
         elif _is_system_path(_pth):
-            self._proxy(SYSTEM_PORT)
+            self._proxy(SYSTEM_PORT, header_timeout=None)
         else:
             # Bukan route UI dikenal, bukan upstream, bukan route system:
             # 404 eksplisit, jangan teruskan ke SPA (error router UI).
