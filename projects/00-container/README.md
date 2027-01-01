@@ -58,6 +58,33 @@ Log container: `podmanw logs ss-gateway|ss-xray|ss-pingy` (helper di
 `/repo/stop projects/00-container` menghentikan supervisor **beserta**
 container-containernya; atau set `ENABLE_PROJECT_CONTAINERS=0`.
 
+### Project baru di dalam 00-container (tanpa republish)
+
+Supervisor mengenali project secara generik: setiap subfolder langsung di
+`projects/00-container/` yang berisi `Containerfile` menjadi container
+`ss-<nama-folder>`. Syaratnya cuma itu — project **harus** di dalam
+`00-container`. Port dibaca dari env `<NAMA>_PORT`, lalu `project.env`
+(`PORT=`), lalu default bawaan untuk gateway/xray/pingy; tanpa port yang
+jelas project dilewati. `project.env` opsional bisa berisi `PORT=`,
+`ROUTE=1` (buka lewat front-proxy di `/<nama>/`, atau `ROUTE_PATH=/lain`),
+dan `ENABLE=0` untuk menonaktifkan satu project. Env yang diteruskan ke
+container: `PORT`, `<NAMA>_PORT`, dan `<NAMA>_TOKEN` (fallback
+`SERVER_TOKEN`). Daftar route HTTP ditulis supervisor ke
+`/data/container-runtime/routes.json` dan dibaca front-proxy apa adanya —
+menambah project tidak perlu mengubah front-proxy maupun `run.sh`.
+
+Alurnya setelah image pertama ter-publish: push folder project baru ke
+repo → auto-sync (maks. `AUTO_SYNC_INTERVAL`, atau tombol **Sync +
+Jalankan** di homepage) → supervisor yang sedang jalan menemukannya pada
+pemeriksaan 5 detikannya, build image-nya sekali, lalu menjalankannya.
+Bila `run.sh` supervisor sendiri yang berubah, `supervisor.sh` me-restart
+supervisor otomatis pada auto-run berikutnya (hash file dibandingkan).
+Yang tetap butuh langkah manual: mengubah **kode di dalam** project yang
+containernya sudah jalan mengharuskan image lama dihapus dulu
+(`podmanw rm -f ss-<nama>` + `podmanw rmi localhost/ss-<nama>:latest`)
+agar supervisor me-rebuild; perubahan file image (`/app/...`,
+`entrypoint.sh`, `Dockerfile`) tetap butuh rebuild image system-server.
+
 ### Transisi: native yang masih jalan tidak diutak-atik
 
 Bila port 5055/443 sudah dipakai proses native lama, container terkait

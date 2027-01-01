@@ -11,6 +11,9 @@
 #   - ss-gateway : proxy /oc (:5055) -> opencode native (127.0.0.1:4096)
 #   - ss-xray    : proxy Xray (:443, host network)
 #   - ss-pingy   : Pingy Lite report website (:5056, host network)
+# Project container baru cukup tambah subfolder di projects/00-container/
+# berisi Containerfile (+ project.env opsional: PORT=, ROUTE=1, ROUTE_PATH=,
+# ENABLE=0); supervisor menemukannya otomatis pada pemeriksaan berikutnya.
 # Semuanya host-network, jadi "berbicara" ke loopback yang sama persis
 # seperti proses native sebelumnya.
 #
@@ -47,9 +50,6 @@ STATE_DIR="${CONTAINER_STATE_DIR:-/data/container-runtime}"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-/data/toolchains}"
 BUNDLE_DIR="$TOOLCHAIN_DIR/container-runtime"
 REPO_DIR="${SYSTEM_REPO_DIR:-/workspace/system-server-repo}"
-GW_DIR="$REPO_DIR/projects/00-container/gateway"
-XR_DIR="$REPO_DIR/projects/00-container/xray"
-PG_DIR="$REPO_DIR/projects/00-container/pingy"
 DOCKER_DATA="${DOCKER_STORAGE_DIR:-/data/docker}"
 PODMAN_ROOT_DIR="${PODMAN_STORAGE_DIR:-/data/containers/storage}"
 PODMAN_RUNROOT="/run/podman-run"
@@ -60,7 +60,6 @@ ENABLE_DOCKERD="${ENABLE_DOCKERD:-0}"
 ENABLE_PODMAN="${ENABLE_PODMAN:-1}"
 ENABLE_PROJECT_CONTAINERS="${ENABLE_PROJECT_CONTAINERS:-1}"
 ENABLE_PINGY="${ENABLE_PINGY:-1}"
-PINGY_PORT="${PINGY_PORT:-5056}"
 MIN_MEM_MB="${MIN_MEM_MB:-1024}"
 
 mkdir -p "$STATE_DIR/bin" "$STATE_DIR/run" "$BUNDLE_DIR" 2>/dev/null || true
@@ -68,6 +67,11 @@ mkdir -p "$STATE_DIR/bin" "$STATE_DIR/run" "$BUNDLE_DIR" 2>/dev/null || true
 # Satu instance supervisor saja (lock dipegang leader sampai mati).
 exec 9>"$STATE_DIR/run/supervisor.lock"
 if ! flock -n 9; then log "instance lain sudah berjalan (lock), keluar"; exit 0; fi
+
+# Catat hash script yang sedang jalan. supervisor.sh membandingkannya dengan
+# file di repo hasil sync dan me-restart supervisor ini bila berubah, agar
+# perubahan run.sh termuat tanpa rebuild image.
+{ sha256sum "$REPO_DIR/projects/00-container/run.sh" 2>/dev/null || sha256sum "$0" 2>/dev/null; } | awk '{print $1}' > "$STATE_DIR/run-supervisor.sha256" || true
 
 IS_GVISOR=0
 grep -qi gvisor /proc/version 2>/dev/null && IS_GVISOR=1
@@ -206,9 +210,9 @@ start_podman() {
     return 1
 }
 
-# --- 6) Container project: gateway + xray + pingy (OpenCode tetap native) -----
+# --- 6) Container project: subfolder 00-container (OpenCode tetap native) -----
 RUN_FLAGS=(--network host)
-GW_SKIP_LOGGED=0; XR_SKIP_LOGGED=0; PG_SKIP_LOGGED=0
+declare -A PROJECT_ROUTES=() SKIP_LOGGED=()
 container_running() {
     [ "$("$PODMANW" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]
 }
@@ -230,87 +234,113 @@ build_image_if_missing() { # tag context containerfile
     log "image $tag siap"
 }
 
-ensure_gateway_container() {
-    local name="ss-gateway" img="localhost/ss-gateway:latest"
-    [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
-    [ -x "$PODMANW" ] || return 0
-    container_running "$name" && return 0
-    if port_listening 5055; then
-        if [ "$GW_SKIP_LOGGED" != "1" ]; then
-            log "container gateway dilewati: port 5055 sudah dipakai proses native (transisi)"
-            GW_SKIP_LOGGED=1
-        fi
-        return 0
-    fi
-    GW_SKIP_LOGGED=0
-    [ -f "$GW_DIR/Containerfile" ] || { log "Containerfile gateway tidak ada di $GW_DIR"; return 1; }
-    build_image_if_missing "$img" "$GW_DIR" "$GW_DIR/Containerfile" || return 1
-    log "menjalankan container gateway (proxy ke opencode native 127.0.0.1:4096)"
-    "$PODMANW" run -d --name "$name" "${RUN_FLAGS[@]}" \
-        -e GATEWAY_PORT=5055 -e OPENCODE_UPSTREAM=http://127.0.0.1:4096 \
-        "$img" >>"$STATE_DIR/container.log" 2>&1 \
-        || { log "gagal menjalankan $name, lihat $STATE_DIR/container.log"; return 1; }
-    log "container $name berjalan"
+read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_ENABLE
+    META_PORT=""; META_ROUTE=0; META_ROUTE_PATH=""; META_ENABLE=1
+    [ -f "$1/project.env" ] || return 0
+    local _k _v
+    while IFS='=' read -r _k _v; do
+        _v="${_v%$'\r'}"
+        case "$_k" in
+            PORT) case "$_v" in ''|*[!0-9]*) ;; *) META_PORT="$_v";; esac;;
+            ROUTE) [ "$_v" = "1" ] && META_ROUTE=1;;
+            ROUTE_PATH)
+                case "$_v" in
+                    /*) case "$_v" in *'"'*|*" "*|*'\'*) ;; *) META_ROUTE_PATH="$_v";; esac;;
+                esac;;
+            ENABLE) [ "$_v" = "0" ] && META_ENABLE=0;;
+        esac
+    done < "$1/project.env"
 }
 
-ensure_xray_container() {
-    local name="ss-xray" img="localhost/ss-xray:latest" port="${XRAY_PORT:-443}"
-    [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
+ensure_one_project_container() { # dir project
+    local dir="$1" name cname img port upper portenv envport tokenenv tokenval route_path
+    name="$(basename "$dir")"
+    case "$name" in
+        ''|*[!a-z0-9_-]*) log "nama project tidak valid, dilewati: $name"; return 0;;
+    esac
+    read_project_meta "$dir"
+    [ "$META_ENABLE" = "1" ] || return 0
+    if [ "$name" = "pingy" ] && [ "$ENABLE_PINGY" != "1" ]; then return 0; fi
+    upper="$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')"
+    portenv="${upper}_PORT"; envport="${!portenv:-}"
+    case "$envport" in ''|*[!0-9]*) envport="";; esac
+    port="${envport:-$META_PORT}"
+    if [ -z "$port" ]; then
+        case "$name" in
+            gateway) port=5055;;
+            xray) port=443;;
+            pingy) port=5056;;
+            *) log "project $name tidak punya PORT (env ${upper}_PORT / project.env PORT), dilewati"; return 0;;
+        esac
+    fi
+    if [ "$META_ROUTE" = "1" ]; then
+        route_path="${META_ROUTE_PATH:-/$name}"
+        PROJECT_ROUTES["$route_path"]="$port"
+    fi
+    cname="ss-${name}"; img="localhost/ss-${name}:latest"
     [ -x "$PODMANW" ] || return 0
-    container_running "$name" && return 0
+    container_running "$cname" && return 0
     if port_listening "$port"; then
-        if [ "$XR_SKIP_LOGGED" != "1" ]; then
-            log "container xray dilewati: port $port sudah dipakai proses native (transisi)"
-            XR_SKIP_LOGGED=1
+        if [ "${SKIP_LOGGED[$name]:-0}" != "1" ]; then
+            log "container $name dilewati: port $port sudah dipakai proses native (transisi)"
+            SKIP_LOGGED["$name"]=1
         fi
         return 0
     fi
-    XR_SKIP_LOGGED=0
-    [ -f "$XR_DIR/Containerfile" ] || { log "Containerfile xray tidak ada di $XR_DIR"; return 1; }
-    build_image_if_missing "$img" "$XR_DIR" "$XR_DIR/Containerfile" || return 1
-    mkdir -p /data/xray /data/toolchains/xray 2>/dev/null || true
-    log "menjalankan container xray (host network, port $port)"
-    "$PODMANW" run -d --name "$name" "${RUN_FLAGS[@]}" \
-        -e XRAY_DATA_DIR=/data/xray -e TOOLCHAIN_DIR=/data/toolchains -e XRAY_PORT="$port" \
-        -v /data/xray:/data/xray -v /data/toolchains/xray:/data/toolchains/xray \
+    SKIP_LOGGED["$name"]=0
+    [ -f "$dir/Containerfile" ] || { log "Containerfile $name tidak ada di $dir"; return 1; }
+    build_image_if_missing "$img" "$dir" "$dir/Containerfile" || return 1
+    local -a runargs=("${RUN_FLAGS[@]}" -e "PORT=$port" -e "${upper}_PORT=$port")
+    tokenenv="${upper}_TOKEN"; tokenval="${!tokenenv:-${SERVER_TOKEN:-}}"
+    runargs+=(-e "${tokenenv}=${tokenval}")
+    case "$name" in
+        gateway) runargs+=(-e OPENCODE_UPSTREAM=http://127.0.0.1:4096);;
+        xray)
+            mkdir -p /data/xray /data/toolchains/xray 2>/dev/null || true
+            runargs+=(-e XRAY_DATA_DIR=/data/xray -e TOOLCHAIN_DIR=/data/toolchains \
+                      -v /data/xray:/data/xray -v /data/toolchains/xray:/data/toolchains/xray);;
+    esac
+    log "menjalankan container $name (port $port)"
+    "$PODMANW" run -d --name "$cname" "${runargs[@]}" \
         "$img" >>"$STATE_DIR/container.log" 2>&1 \
-        || { log "gagal menjalankan $name, lihat $STATE_DIR/container.log"; return 1; }
-    log "container $name berjalan"
+        || { log "gagal menjalankan $cname, lihat $STATE_DIR/container.log"; return 1; }
+    log "container $cname berjalan"
 }
 
-ensure_pingy_container() {
-    local name="ss-pingy" img="localhost/ss-pingy:latest" port="${PINGY_PORT:-5056}"
-    [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
-    [ "$ENABLE_PINGY" = "1" ] || return 0
-    [ -x "$PODMANW" ] || return 0
-    container_running "$name" && return 0
-    if port_listening "$port"; then
-        if [ "$PG_SKIP_LOGGED" != "1" ]; then
-            log "container pingy dilewati: port $port sudah dipakai proses native (transisi)"
-            PG_SKIP_LOGGED=1
-        fi
-        return 0
+write_routes_file() { # routes.json dibaca front-proxy; ditulis hanya bila berubah
+    local file="$STATE_DIR/routes.json" tmp="$STATE_DIR/.routes.json.tmp" json="{" first=1 rp
+    for rp in "${!PROJECT_ROUTES[@]}"; do
+        [ "$first" = "1" ] || json+=","
+        first=0
+        json+="\"$rp\":${PROJECT_ROUTES[$rp]}"
+    done
+    json+="}"
+    if [ ! -f "$file" ] || [ "$(cat "$file" 2>/dev/null)" != "$json" ]; then
+        printf '%s\n' "$json" > "$tmp" 2>/dev/null && mv "$tmp" "$file" 2>/dev/null || true
     fi
-    PG_SKIP_LOGGED=0
-    [ -f "$PG_DIR/Containerfile" ] || { log "Containerfile pingy tidak ada di $PG_DIR"; return 1; }
-    build_image_if_missing "$img" "$PG_DIR" "$PG_DIR/Containerfile" || return 1
-    log "menjalankan container pingy (report website, port $port)"
-    "$PODMANW" run -d --name "$name" "${RUN_FLAGS[@]}" \
-        -e PINGY_PORT="$port" -e PINGY_TOKEN="${PINGY_TOKEN:-${SERVER_TOKEN:-}}" \
-        "$img" >>"$STATE_DIR/container.log" 2>&1 \
-        || { log "gagal menjalankan $name, lihat $STATE_DIR/container.log"; return 1; }
-    log "container $name berjalan"
 }
 
 ensure_project_containers() {
     [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
-    ensure_gateway_container || true
-    ensure_xray_container || true
-    ensure_pingy_container || true
+    PROJECT_ROUTES=()
+    local d
+    for d in "$REPO_DIR/projects/00-container"/*/; do
+        [ -d "$d" ] || continue
+        [ -f "$d/Containerfile" ] || continue
+        ensure_one_project_container "${d%/}" || true
+    done
+    write_routes_file
 }
 
 stop_children() {
     if [ -x "$PODMANW" ]; then
+        local _d _n
+        for _d in "$REPO_DIR/projects/00-container"/*/; do
+            [ -d "$_d" ] || continue
+            _n="$(basename "$_d")"
+            case "$_n" in ''|*[!a-z0-9_-]*) continue;; esac
+            "$PODMANW" rm -f "ss-${_n}" >/dev/null 2>&1 || true
+        done
         "$PODMANW" rm -f ss-gateway ss-xray ss-pingy >/dev/null 2>&1 || true
     fi
     [ -n "$DOCKER_PID" ] && kill "$DOCKER_PID" 2>/dev/null || true

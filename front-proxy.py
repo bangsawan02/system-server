@@ -12,8 +12,11 @@ proxy kecil ini duduk di PORT:
   - route UI dikenal (/automations, /settings, /connect, /components,
     /new-session, /server/<server>/session/<id>) -> gateway (selalu,
     tak tergantung cookie; "/" tetap diputuskan cookie)
-  - /pingy, /pingy/*      -> ss-pingy 127.0.0.1:5056 (prefix /pingy di-strip
-                              di sini; UI pingy memakai path relatif)
+  - route project 00-container (/pingy, dst.) -> port container ybs;
+                              daftar route dibaca dari ROUTES_FILE yang
+                              ditulis supervisor 00-container, prefix
+                              di-strip di sini (project baru cukup tambah
+                              folder di 00-container, tanpa edit file ini)
   - path system (/info, /files/*, /repo/*, dst) -> system-server 8001
   - selain itu            -> 404 (bukan route UI; jangan teruskan ke SPA)
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
@@ -22,11 +25,14 @@ browser tanpa token query. Rute system-server tetap dicek token oleh
 supervisor.sh sendiri; /api/* milik pingy dicek token oleh pingy sendiri
 (PINGY_TOKEN).
 Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
-     GATEWAY_PORT (default 5055), PINGY_PORT (default 5056)
+     GATEWAY_PORT (default 5055), PINGY_PORT (default 5056, fallback
+     route /pingy bila ROUTES_FILE belum ada),
+     ROUTES_FILE (default /data/container-runtime/routes.json)
 """
 
 import gzip
 import http.client
+import json
 import zlib
 import os
 import re
@@ -39,6 +45,7 @@ PORT = int(os.environ.get("FRONT_PORT") or os.environ.get("PORT") or "8000")
 SYSTEM_PORT = int(os.environ.get("SYSTEM_PORT", "8001"))
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
 PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
+ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes.json")
 
 UPSTREAM_PREFIXES = (
     "/_assets/", "/icons/", "/api/", "/api", "/event", "/global", "/pty",
@@ -58,6 +65,48 @@ SYSTEM_PREFIXES = ("/files/", "/repo/")
 
 def _is_system_path(path):
     return path in SYSTEM_PATHS or path.startswith(SYSTEM_PREFIXES)
+
+
+# Route project 00-container: {"/pingy": 5056, ...} ditulis supervisor ke
+# ROUTES_FILE setiap kali daftar project berubah; muat ulang hanya bila
+# mtime berubah. Bila file belum ada (supervisor belum pernah menulis),
+# pakai fallback bawaan /pingy agar project pingy tetap bisa dibuka.
+_routes_cache = {}
+_routes_mtime = None
+
+
+def _load_routes():
+    global _routes_cache, _routes_mtime
+    try:
+        mtime = os.stat(ROUTES_FILE).st_mtime
+    except OSError:
+        return {"/pingy": PINGY_PORT}
+    if mtime == _routes_mtime:
+        return _routes_cache
+    loaded = {}
+    try:
+        with open(ROUTES_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for route_path, port in data.items():
+                if isinstance(route_path, str) and route_path.startswith("/") and isinstance(port, int):
+                    loaded[route_path] = port
+    except Exception:
+        loaded = _routes_cache
+    _routes_cache = loaded
+    _routes_mtime = mtime
+    return _routes_cache
+
+
+def _match_project_route(path):
+    routes = _load_routes()
+    for route_path, port in sorted(routes.items(), key=lambda kv: -len(kv[0])):
+        if path == route_path or path.startswith(route_path + "/"):
+            rest = path[len(route_path):] or "/"
+            if not rest.startswith("/"):
+                rest = "/" + rest
+            return port, rest
+    return None
 
 
 # Route dokumen yang dikenal router UI OpenCode (parser di bundle UI):
@@ -333,13 +382,13 @@ class Handler(BaseHTTPRequestHandler):
         if _pth == "/oc" or _pth.startswith("/oc/"):
             self._redirect_oc(_parsed)
             return
-        if _pth == "/pingy" or _pth.startswith("/pingy/"):
-            # ss-pingy hanya melayani dari root; strip prefix /pingy di sini.
-            _rest = _pth[len("/pingy"):]
-            if not _rest.startswith("/"):
-                _rest = "/" + _rest
+        _project_route = _match_project_route(_pth)
+        if _project_route is not None:
+            # Project container 00-container hanya melayani dari root;
+            # strip prefix route-nya di sini.
+            _port, _rest = _project_route
             self.path = _rest + (("?" + _parsed.query) if _parsed.query else "")
-            self._proxy(PINGY_PORT)
+            self._proxy(_port)
         elif _gateway_path(self.path, self.headers):
             parsed = urlsplit(self.path)
             pth = parsed.path or "/"

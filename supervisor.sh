@@ -512,9 +512,32 @@ start_project_background() {
     printf '%s %s\n' "$PROJECT_PID" "$st" > "$SYSTEM_REPO_DIR/.system-server/pids/$key.pid" || return 1
 }
 
+restart_container_supervisor_if_changed() {
+    # Supervisor 00-container yang sedang jalan tidak membaca ulang run.sh
+    # dari disk. Bila hash run.sh di repo (hasil sync) berbeda dari yang
+    # dicatat supervisor saat start, restart prosesnya di sini agar loop
+    # berikutnya memuat kode terbaru (termasuk project container baru).
+    local runsh="$SYSTEM_REPO_DIR/projects/00-container/run.sh"
+    local statedir="${CONTAINER_STATE_DIR:-/data/container-runtime}"
+    local hashfile="$statedir/run-supervisor.sha256"
+    local cur stored found pid
+    [ -f "$runsh" ] || return 0
+    cur="$(sha256sum "$runsh" 2>/dev/null | awk '{print $1}')"
+    [ -n "$cur" ] || return 0
+    found="$(find_project_pid "projects/00-container")" || return 0
+    stored="$(cat "$hashfile" 2>/dev/null || true)"
+    [ "$stored" = "$cur" ] && return 0
+    pid="${found%% *}"
+    log "run.sh 00-container berubah — restart supervisor pid $pid"
+    kill_project_pid "$pid" || true
+    rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$(project_key "projects/00-container").pid" \
+          "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "projects/00-container").pid"
+}
+
 auto_run_projects() {
     local d project types rc
     [ -d "$SYSTEM_REPO_DIR" ] || { log "repo belum tersedia; project tidak dijalankan"; return 0; }
+    restart_container_supervisor_if_changed
     # Mode utama: system-server hanya menyalakan supervisor 00-container;
     # project lain (gateway, xray) berjalan sebagai container di dalamnya
     # (OpenCode server tetap native oleh entrypoint). AUTO_RUN_ALL_PROJECTS=1
