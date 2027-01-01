@@ -40,6 +40,7 @@ const NATIVE_FP_PORT_FILE = path.join(STATE_DIR, 'native-front-proxy.port');
 const OPENCODE_PID_FILE = process.env.OPENCODE_PID_FILE || '/data/opencode/opencode.pid';
 const OPENCODE_PORT = Number(process.env.OPENCODE_PORT || 4096) || 4096;
 const PROTECTED_PROJECTS = new Set(['opencode']);
+const CORE_PROXY_PROJECTS = new Set(['gateway', 'front-proxy']);
 const SUPERVISOR_LOG_FILE = path.join(LOGS_DIR, 'manager.log');
 
 const ENABLE_PROJECTS = (process.env.ENABLE_PROJECTS ?? process.env.ENABLE_PROJECT_CONTAINERS ?? '1') === '1';
@@ -476,21 +477,27 @@ function ensureNpmDeps(name, dir, logFile, env) {
 
 function consumeRestartFlags() {
   const restartAllFile = path.join(STATE_DIR, 'restart-all.flag');
+  const restartProjectsFile = path.join(STATE_DIR, 'restart-projects.flag');
   let restartAll = false;
+  let restartProjects = false;
   if (fs.existsSync(restartAllFile)) {
     restartAll = true;
     try { fs.unlinkSync(restartAllFile); } catch {}
   }
+  if (fs.existsSync(restartProjectsFile)) {
+    restartProjects = true;
+    try { fs.unlinkSync(restartProjectsFile); } catch {}
+  }
   const names = new Set();
   try {
     for (const f of fs.readdirSync(STATE_DIR)) {
-      if (f.startsWith('restart-') && f.endsWith('.flag') && f !== 'restart-all.flag') {
+      if (f.startsWith('restart-') && f.endsWith('.flag') && f !== 'restart-all.flag' && f !== 'restart-projects.flag') {
         names.add(f.slice('restart-'.length, -'.flag'.length));
         try { fs.unlinkSync(path.join(STATE_DIR, f)); } catch {}
       }
     }
   } catch {}
-  return { restartAll, names };
+  return { restartAll, restartProjects, names };
 }
 
 function writeRoutesFile(routesObj) {
@@ -567,7 +574,7 @@ async function reconcile() {
   scanning = true;
   try {
     ensureDirs();
-    const { restartAll, names: restartNames } = consumeRestartFlags();
+    const { restartAll, restartProjects, names: restartNames } = consumeRestartFlags();
     const desired = new Set();
     const routes = {};
     const usedPorts = new Map();
@@ -624,7 +631,7 @@ async function reconcile() {
         const cmdText = [cmdSpec.cmd, ...cmdSpec.args].join(' ');
         const projHash = computeProjectHash(dir);
         const spec = sha256String(`${name}|${port}|${tokenHash}|${projHash}|${extras}|${cmdText}`);
-        const forceRestart = restartAll || restartNames.has(name);
+        const forceRestart = restartAll || restartNames.has(name) || (restartProjects && !CORE_PROXY_PROJECTS.has(name));
         const existing = children.get(name);
         const isAlive = existing && existing.pid > 0 && isPidAlive(existing.pid);
 
@@ -887,7 +894,8 @@ function cmdReload() {
 function cmdRestart(target) {
   ensureDirs();
   const pid = readManagerPid();
-  if (target && !PROJECT_NAME_RE.test(target)) {
+  const isAll = target === '--all' || target === 'all';
+  if (target && !isAll && !PROJECT_NAME_RE.test(target)) {
     console.error(`[00-container] nama proyek tidak valid: ${target}`);
     process.exit(1);
   }
@@ -895,17 +903,22 @@ function cmdRestart(target) {
     console.error(`[00-container] ${target} dilindungi — tidak ikut mati/restart oleh npm.`);
     process.exit(1);
   }
-  if (target) {
+  if (isAll) {
+    writeAtomic(path.join(STATE_DIR, 'restart-all.flag'), `${Date.now()}\n`);
+  } else if (target) {
     writeAtomic(path.join(STATE_DIR, `restart-${target}.flag`), `${Date.now()}\n`);
   } else {
-    writeAtomic(path.join(STATE_DIR, 'restart-all.flag'), `${Date.now()}\n`);
+    // Default restart hanya proyek kerja (pingy, xray, proyek baru);
+    // gateway/front-proxy & opencode tetap hidup agar sesi UI /oc/ tidak putus.
+    writeAtomic(path.join(STATE_DIR, 'restart-projects.flag'), `${Date.now()}\n`);
   }
   if (!pid) {
     console.error('[00-container] manager tidak sedang berjalan. Jalankan: npm start');
     process.exit(1);
   }
   process.kill(pid, 'SIGHUP');
-  console.log(`[00-container] restart ${target || 'semua proyek npm'} dikirim ke manager (pid ${pid}) — opencode tetap hidup`);
+  const label = isAll ? 'semua proyek npm (termasuk gateway/front-proxy)' : (target || 'proyek npm (gateway/front-proxy tetap hidup)');
+  console.log(`[00-container] restart ${label} dikirim ke manager (pid ${pid}) — opencode tetap hidup`);
 }
 
 async function cmdStop() {

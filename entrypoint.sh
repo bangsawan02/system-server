@@ -156,17 +156,22 @@ start_opencode() {
   fi
   OPENCODE_PID=$!
   printf '%s\n' "$OPENCODE_PID" > "$OPENCODE_PID_FILE" 2>/dev/null || true
-  local i
-  for i in $(seq 1 30); do
+  local i code
+  for i in $(seq 1 90); do
     if ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
       return 1
     fi
-    if curl -fsS --max-time 2 -u "opencode:${OPENCODE_PASSWORD}" \
-        http://127.0.0.1:4096/api/info -o /dev/null 2>/dev/null; then
+    # Anggap siap begitu port 4096 merespons HTTP (200/401/404/dll.),
+    # supaya tidak salah membunuh OpenCode hanya karena path /api/info berbeda.
+    code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' \
+        -u "opencode:${OPENCODE_PASSWORD}" http://127.0.0.1:4096/api/info 2>/dev/null || echo 000)"
+    if [ "$code" != "000" ]; then
       return 0
     fi
     sleep 1
   done
+  # Proses masih hidup tapi belum merespons dalam 90 dtk: biarkan jalan, jangan di-kill.
+  kill -0 "$OPENCODE_PID" 2>/dev/null && return 0
   return 1
 }
 
@@ -184,14 +189,16 @@ if [ ! -x "$OPENCODE_BIN" ]; then
 elif [ -z "$OPENCODE_PASSWORD" ]; then
   echo "[entrypoint] PERINGATAN: password OpenCode tidak tersedia — OpenCode dilewati, API tetap dijalankan" >&2
 else
+  OPENCODE_WANTED=1
   echo "[entrypoint] Menyalakan OpenCode ($OPENCODE_BIN) di port internal 4096 ..."
   if start_opencode; then
-    OPENCODE_WANTED=1
     echo "[entrypoint] OpenCode siap; akses melalui http://localhost:4096/"
   else
-    echo "[entrypoint] PERINGATAN: OpenCode gagal start; API tetap dijalankan tanpa OpenCode" >&2
-    [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null
-    OPENCODE_PID=""
+    echo "[entrypoint] PERINGATAN: OpenCode belum siap saat boot — watchdog akan mencoba lagi" >&2
+    if [ -n "$OPENCODE_PID" ] && ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
+      OPENCODE_PID=""
+      rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true
+    fi
   fi
 fi
 
@@ -256,7 +263,9 @@ SOCAT_PID=$!
 # xray, dan proyek npm/node/python/sh baru) langsung sebagai proses native dan
 # hanya me-restart front-proxy bila file front-proxy.py/port di repo berubah.
 
-trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true; [ -n "$FRONT_NATIVE_PID" ] && kill "$FRONT_NATIVE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
+# Jangan bunuh OpenCode/socat pada SIGHUP (sering terkirim saat reload).
+trap '' HUP
+trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true; [ -n "$FRONT_NATIVE_PID" ] && kill "$FRONT_NATIVE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
 
 SUP_RETRY_AT=0
 while kill -0 "$SOCAT_PID" 2>/dev/null; do
