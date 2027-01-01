@@ -4,7 +4,7 @@ Project proxy yang dijalankan system-server sebagai project shell
 (`run.sh` otomatis terdeteksi & dijalankan saat container start):
 
 ```
-projects/xray/
+projects/00-container/xray/
 ├── run.sh              # entrypoint: cari/unduh binary, generate config, exec xray
 ├── config.example.json # contoh config (run.sh membuat aslinya otomatis)
 ├── README.md
@@ -41,25 +41,25 @@ Otomatis saat container start, atau manual lewat API:
 TOKEN=$(cat data/server-token)   # di host: hasil docker compose exec system-server cat /data/server-token
 curl -s -X POST http://localhost:8000/repo/run \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"project":"projects/xray"}'
+  -d '{"project":"projects/00-container/xray"}'
 
 # Berhenti:
 curl -s -X POST http://localhost:8000/repo/stop \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"project":"projects/xray"}'
+  -d '{"project":"projects/00-container/xray"}'
 ```
 
 Log project:
-`GET /repo/logs?project=projects/xray` (auth Bearer), atau file
+`GET /repo/logs?project=projects/00-container/xray` (auth Bearer), atau file
 `logs/` pada `XRAY_DATA_DIR`.
 
 ## Deploy hanya lewat repo-sync
 
 Tidak perlu memanggil API manual setelah project ini ter-commit:
 
-1. Commit folder `projects/xray/` ke repo dan push (binary hasil unduhan
+1. Commit folder `projects/00-container/xray/` ke repo dan push (binary hasil unduhan
    dan `config.json`/`client.txt` memang di luar repo — lihat
-   `.gitignore`; binary manual di `projects/xray/xray/` dikecualikan
+   `.gitignore`; binary manual di `projects/00-container/xray/xray/` dikecualikan
    dari `git clean` saat force-sync, sama seperti OpenCode gateway).
 2. Loop auto-sync entrypoint (`AUTO_SYNC_INTERVAL`, default 300 detik)
    menarik commit baru; saat HEAD berubah ia menjalankan

@@ -3,7 +3,7 @@
 Project terpisah yang menjalankan **system server** ditulis dalam **shell murni**
 (tanpa Python sebagai inti). Dockerfile memasang Python 3, pip, dan Node.js
 sebagai runtime bawaan agar project siap dijalankan. Binary OpenCode **tidak**
-ada di image — ia disimpan di project gateway eksternal (`projects/gateway/opencode/opencode`
+ada di image — ia disimpan di project gateway eksternal (`projects/00-container/gateway/opencode/opencode`
 di dalam repo hasil sync) dan dijalankan entrypoint dari sana; gateway itu pula
 yang memasangnya di rute `/oc` pada port `5055`. Go serta versi
 Node.js khusus tetap di-unduh & di-instal otomatis saat dibutuhkan, lalu
@@ -65,18 +65,18 @@ Binary OpenCode disimpan di repo yang di-sync system server, bukan di image
 Docker. Taruh binary resminya (sesuai arsitektur container) di:
 
 ```
-workspace-data/system-server-repo/projects/gateway/opencode/opencode
+workspace-data/system-server-repo/projects/00-container/gateway/opencode/opencode
 ```
 
-di host, yaitu `/workspace/system-server-repo/projects/gateway/opencode/opencode`
+di host, yaitu `/workspace/system-server-repo/projects/00-container/gateway/opencode/opencode`
 di container. Entrypoint menjalankannya dari path itu (`OPENCODE_BIN` di `.env` bisa
 mengoverride); kalau tidak ada, container gagal start dengan pesan jelas.
-Folder `projects/gateway/` di dalam repo sengaja dikecualikan dari `git clean` saat
+Folder `projects/00-container/gateway/` di dalam repo sengaja dikecualikan dari `git clean` saat
 sync paksa (`force`), jadi binary tidak terhapus — tapi ia juga **tidak**
 di-commit ke git (file untracked di clone repo). Konfigurasi dan data OpenCode
 tetap disimpan di `data/opencode` agar tetap ada setelah container dibuat ulang.
 
-Project gateway eksternal itu (`projects/gateway/main.py`, stdlib saja) juga
+Project gateway eksternal itu (`projects/00-container/gateway/main.py`, stdlib saja) juga
 yang memasang OpenCode di rute **`/oc`** pada port `5055`: ia men-strip prefix
 `/oc` lalu meneruskan request ke upstream `:4096`, termasuk path absolut
 bawaan UI (`/_assets/*`, `/api/*`, stream event, WebSocket). Jadi OpenCode
@@ -140,7 +140,7 @@ autentikasi GitHub dan tidak disimpan di URL remote.
 
 Setelah sync berhasil, saat container start system-server otomatis menjalankan
 project yang didukung di subfolder repo (maksimal dua tingkat, misalnya
-`projects/gateway`). Root repo tidak dijalankan. Jika sync gagal, auto-start
+`projects/00-container/gateway`). Root repo tidak dijalankan. Jika sync gagal, auto-start
 dilewati agar tidak menjalankan versi project yang sudah usang. Project yang
 ditambahkan ketika container sedang berjalan dapat dijalankan dengan
 `POST /repo/sync`, lalu `POST /repo/run`.
@@ -164,9 +164,9 @@ curl -s -X POST $BASE/repo/sync   "${AUTH[@]}" -d '{}'
 curl -s -H "Authorization: Bearer $TOKEN" $BASE/repo/projects
 
 # jalankan project manual (project yang sama juga otomatis jalan saat startup)
-curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/gateway"}'
-curl -s -H "Authorization: Bearer $TOKEN" "$BASE/repo/logs?project=projects/gateway"
-curl -s -X POST $BASE/repo/stop "${AUTH[@]}" -d '{"project":"projects/gateway"}'
+curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/00-container/gateway"}'
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/repo/logs?project=projects/00-container/gateway"
+curl -s -X POST $BASE/repo/stop "${AUTH[@]}" -d '{"project":"projects/00-container/gateway"}'
 
 # paksa perintah sendiri
 curl -s -X POST $BASE/repo/run "${AUTH[@]}" -d '{"project":"projects/ssh","command":"bash run.sh","mode":"foreground"}'
@@ -228,4 +228,4 @@ system-server/
     - "127.0.0.1:443:443"
     - "127.0.0.1:8080:8080"
   ```
-  Setelah itu project proxy tinggal diletakkan di `projects/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/xray","mode":"background"}`. Bila memakai `docker-compose.host.yml` (`network_mode: host`), mapping `ports:` tidak diperlukan sama sekali: bind `0.0.0.0` aplikasi (mis. Xray di 443) langsung menjadi port host — lihat catatan di file override itu dan `projects/xray/README.md`.
+  Setelah itu project proxy tinggal diletakkan di `projects/00-container/xray/` dengan `run.sh` yang jalankan Xray, lalu `POST /repo/run {"project":"projects/00-container/xray","mode":"background"}`. Bila memakai `docker-compose.host.yml` (`network_mode: host`), mapping `ports:` tidak diperlukan sama sekali: bind `0.0.0.0` aplikasi (mis. Xray di 443) langsung menjadi port host — lihat catatan di file override itu dan `projects/00-container/xray/README.md`.

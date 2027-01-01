@@ -1,0 +1,4 @@
+# Binary OpenCode (274 MB) tidak ikut context build image gateway.
+opencode/
+__pycache__/
+*.pyc

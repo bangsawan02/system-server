@@ -76,7 +76,7 @@ else
 fi
 
 # --- 4) OpenCode (opsional; API tetap jalan bila tidak tersedia) ------------
-OPENCODE_BIN="${OPENCODE_BIN:-$SYSTEM_REPO_DIR/projects/gateway/opencode/opencode}"
+OPENCODE_BIN="${OPENCODE_BIN:-$SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode}"
 OPENCODE_PID=""
 OPENCODE_WANTED=0
 OPENCODE_PASSWORD="${SERVER_TOKEN:-}"
@@ -95,9 +95,9 @@ if [ -z "$OPENCODE_PASSWORD" ]; then
 fi
 
 # Binary OpenCode disimpan di project gateway eksternal di repo hasil sync
-# ($SYSTEM_REPO_DIR/projects/gateway/opencode/), bukan di image. Taruh binary
+# ($SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/), bukan di image. Taruh binary
 # resminya di sana, misal:
-#   curl -fsSL https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz | tar -xz -C "$SYSTEM_REPO_DIR/projects/gateway/opencode"
+#   curl -fsSL https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz | tar -xz -C "$SYSTEM_REPO_DIR/projects/00-container/gateway/opencode"
 start_opencode() {
   mkdir -p /data/opencode
   HOME=/data/opencode \
@@ -123,10 +123,10 @@ start_opencode() {
 }
 
 # Pastikan binary OpenCode tersedia (unduh otomatis bila belum ada).
-if [ -n "${SYSTEM_REPO_DIR:-}" ] && [ -f "$SYSTEM_REPO_DIR/projects/gateway/main.py" ]; then
+if [ -n "${SYSTEM_REPO_DIR:-}" ] && [ -f "$SYSTEM_REPO_DIR/projects/00-container/gateway/main.py" ]; then
   if [ ! -x "$OPENCODE_BIN" ]; then
-    echo "[entrypoint] binary OpenCode belum ada, mencoba unduh via projects/gateway/main.py ..."
-    python3 "$SYSTEM_REPO_DIR/projects/gateway/main.py" --download-opencode 2>/dev/null || \
+    echo "[entrypoint] binary OpenCode belum ada, mencoba unduh via projects/00-container/gateway/main.py ..."
+    python3 "$SYSTEM_REPO_DIR/projects/00-container/gateway/main.py" --download-opencode 2>/dev/null || \
       echo "[entrypoint] PERINGATAN: unduhan OpenCode otomatis gagal, Anda dapat pasang manual di $OPENCODE_BIN" >&2
   fi
 fi

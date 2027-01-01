@@ -34,9 +34,9 @@ services:
       - "127.0.0.1:2222:22"        # SSH (openssh bawaan)
       - "127.0.0.1:5055:5055"      # Gateway project (bind aplikasi ke 0.0.0.0:5055)
       - "127.0.0.1:4096:4096"      # OpenCode v2.5.1 (web UI dan API)
-      # Xray (projects/xray) sengaja TANPA mapping port di sini: aksesnya lewat
+      # Xray (projects/00-container/xray) sengaja TANPA mapping port di sini: aksesnya lewat
       # docker-compose.host.yml (network_mode: host) — bind 0.0.0.0:443 di dalam
-      # container langsung menjadi port 443 host. Lihat projects/xray/README.md.
+      # container langsung menjadi port 443 host. Lihat projects/00-container/xray/README.md.
 
     environment:
       SERVER_TOKEN: ""
@@ -61,7 +61,7 @@ services:
       # Sinkronisasi otomatis saat container hidup (cek commit baru ke GitHub).
       AUTO_SYNC_ENABLED: "1"
       AUTO_SYNC_INTERVAL: "300"
-      # Path binary OpenCode di project gateway (default: $SYSTEM_REPO_DIR/projects/gateway/opencode/opencode).
+      # Path binary OpenCode di project gateway (default: $SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode).
       OPENCODE_BIN: ""
       # Port tambahan yang dibuka di dalam container (misal Xray: 443,8080,1080).
       EXTRA_PORTS: ""
@@ -71,6 +71,8 @@ services:
       # di gVisor); ENABLE_DOCKERD=1 hanya untuk eksperimen. MIN_MEM_MB = guardrail OOM.
       ENABLE_DOCKERD: "0"
       ENABLE_PODMAN: "1"
+      # Container project (ss-gateway/ss-xray) di dalam Podman; OpenCode tetap native.
+      ENABLE_PROJECT_CONTAINERS: "1"
       MIN_MEM_MB: "1024"
 
     volumes:

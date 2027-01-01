@@ -15,7 +15,7 @@
 #
 # Binary OpenCode TIDAK dipasang di image: binary-nya disimpan di project
 # gateway eksternal di repo hasil sync, yaitu
-# $SYSTEM_REPO_DIR/projects/gateway/opencode/opencode (di volume /workspace),
+# $SYSTEM_REPO_DIR/projects/00-container/gateway/opencode/opencode (di volume /workspace),
 # dan dijalankan oleh entrypoint.sh dari path tersebut.
 #
 # Build args:

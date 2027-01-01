@@ -513,7 +513,17 @@ start_project_background() {
 auto_run_projects() {
     local d project types rc
     [ -d "$SYSTEM_REPO_DIR" ] || { log "repo belum tersedia; project tidak dijalankan"; return 0; }
-    for d in "$SYSTEM_REPO_DIR"/*/ "$SYSTEM_REPO_DIR"/*/*/; do
+    # Mode utama: system-server hanya menyalakan supervisor 00-container;
+    # project lain (gateway, xray) berjalan sebagai container di dalamnya
+    # (OpenCode server tetap native oleh entrypoint). AUTO_RUN_ALL_PROJECTS=1
+    # untuk perilaku lama (semua project folder dijalankan native).
+    local -a dirs=()
+    if [ "${AUTO_RUN_ALL_PROJECTS:-0}" != "1" ] && [ -d "$SYSTEM_REPO_DIR/projects/00-container" ]; then
+        dirs=("$SYSTEM_REPO_DIR/projects/00-container/")
+    else
+        dirs=("$SYSTEM_REPO_DIR"/*/ "$SYSTEM_REPO_DIR"/*/*/)
+    fi
+    for d in "${dirs[@]}"; do
         [ -d "$d" ] || continue
         types="$(detect_project "$d")" || continue
         project="${d#"$SYSTEM_REPO_DIR"/}"; project="${project%/}"

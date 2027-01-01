@@ -1,0 +1,6 @@
+# Binary OpenCode resmi — diunduh runtime (main.py --download-opencode /
+# entrypoint), JANGAN commit. Dikecualikan juga dari git clean force-sync
+# lewat repo-sync.sh (-e projects/00-container/gateway/opencode).
+opencode/
+__pycache__/
+*.pyc

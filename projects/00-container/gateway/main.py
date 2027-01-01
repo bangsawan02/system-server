@@ -2,7 +2,7 @@
 """Gateway eksternal — memasang OpenCode di rute /oc pada port 5055.
 
 Project terpisah (di repo hasil sync) yang dijalankan system-server seperti
-project lain: `POST /repo/run {"project":"projects/gateway"}` atau otomatis
+project lain: `POST /repo/run {"project":"projects/00-container/gateway"}` atau otomatis
 saat container start. Tanpa dependensi di luar Python stdlib.
 
 Binary `opencode serve` hanya melayani UI dari root ("/"), bukan subpath,
@@ -452,10 +452,15 @@ def main():
         return
 
     # Pastikan binary OpenCode tersedia sebelum gateway dijalankan.
-    try:
-        download_opencode()
-    except Exception as exc:  # tidak boleh crash gateway karena binary
-        print(f"[gateway] PERINGATAN: tidak dapat menyiapkan binary OpenCode: {exc}", flush=True)
+    # Di dalam container (ss-gateway) binary tidak diperlukan: upstream adalah
+    # OpenCode native di host, jadi unduhan dilewati via env ini.
+    if os.environ.get("GATEWAY_SKIP_OPENCODE_DOWNLOAD") == "1":
+        print("[gateway] unduhan binary OpenCode dilewati (GATEWAY_SKIP_OPENCODE_DOWNLOAD=1)", flush=True)
+    else:
+        try:
+            download_opencode()
+        except Exception as exc:  # tidak boleh crash gateway karena binary
+            print(f"[gateway] PERINGATAN: tidak dapat menyiapkan binary OpenCode: {exc}", flush=True)
 
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True

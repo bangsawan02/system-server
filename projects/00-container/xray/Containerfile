@@ -1,0 +1,15 @@
+# Xray sebagai container di dalam Podman.
+# run.sh yang sama dengan project native dipakai sebagai entrypoint:
+# ia mencari binary di volume toolchain (/data/toolchains/xray) atau
+# mengunduhnya (curl), membuat config di /data/xray pada run pertama,
+# lalu exec xray. python3 di base image dipakai untuk generate config
+# dan ekstrak zip bila download.
+FROM python:3.12-slim-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY run.sh /app/run.sh
+
+ENTRYPOINT ["bash", "/app/run.sh"]

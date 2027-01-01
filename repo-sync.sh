@@ -100,7 +100,7 @@ repo_sync_repository() {
                 REPO_SYNC_ERROR="gagal checkout branch $branch"; rc=1
             elif ! repo_sync_git -C "$SYSTEM_REPO_DIR" reset --hard "origin/$branch" >"$log_file" 2>&1; then
                 REPO_SYNC_ERROR="gagal reset branch $branch"; rc=1
-            elif ! repo_sync_git -C "$SYSTEM_REPO_DIR" clean -fd -e projects/gateway/opencode -e projects/xray/xray >"$log_file" 2>&1; then
+            elif ! repo_sync_git -C "$SYSTEM_REPO_DIR" clean -fd -e projects/00-container/gateway/opencode -e projects/00-container/xray/xray >"$log_file" 2>&1; then
                 REPO_SYNC_ERROR="gagal membersihkan repo"; rc=1
             fi
         else
