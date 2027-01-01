@@ -147,14 +147,19 @@ check_auth() {
 runtime_installed() {
     case "$1" in python|python3) command -v python3 >/dev/null;; pip) command -v pip3 >/dev/null || command -v pip >/dev/null;; node) command -v node >/dev/null;; go) command -v go >/dev/null;; *) command -v "$1" >/dev/null;; esac
 }
+python_venv_ok() {
+    # Image ramping hanya membawa python3 dasar; venv+ensurepip (paket
+    # python3-venv) dipasang on-demand oleh ensure_runtime bila kurang.
+    python3 -c 'import venv, ensurepip' >/dev/null 2>&1
+}
 ensure_runtime() {
     local m a vs d cur w gv tmpf
     case "$1" in
         python|python3)
-            runtime_installed python && return 0
+            runtime_installed python && python_venv_ok && return 0
             [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
             [ "$ALLOW_PACKAGE_INSTALL" = "1" ] || return 1
-            log "Install Python..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip >/dev/null 2>&1 && runtime_installed python;;
+            log "Install Python + venv/pip (on-demand)..."; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq python3 python3-pip python3-venv >/dev/null 2>&1 && runtime_installed python && python_venv_ok;;
         pip)
             runtime_installed pip && return 0
             [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
@@ -172,8 +177,14 @@ ensure_runtime() {
             fi
             [ "$RUNTIME_AUTO_INSTALL" = "1" ] || return 1
             case "$(uname -m)" in x86_64) a="x64";; aarch64|arm64) a="arm64";; *) log "Node: arsitektur tidak didukung: $(uname -m)"; return 1;; esac
-            vs="$(curl -fsSL --retry 3 "https://nodejs.org/dist/latest-v${m}/SHASUMS256.txt" 2>/dev/null | grep "linux-${a}.tar.xz" | head -1 | sed -E 's/.*node-(v[0-9]+\.[0-9]+\.[0-9]+)-linux.*/\1/')"
-            [ -n "$vs" ] || { log "gagal menentukan versi Node latest-v$m"; return 1; }
+            # Resolusi versi terbaru major ini dari index.json resmi (alias
+            # latest-vXX/SHASUMS256.txt tidak selalu tersedia); fallback ke
+            # cara lama bila index gagal dimuat.
+            vs="$(curl -fsSL --retry 3 "https://nodejs.org/dist/index.json" 2>/dev/null | jq -r --arg p "v${m}." '[.[] | select(.version | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | select(.version | startswith($p))] | .[0].version // empty' 2>/dev/null)"
+            if [ -z "$vs" ] || [ "$vs" = "null" ]; then
+                vs="$(curl -fsSL --retry 3 "https://nodejs.org/dist/latest-v${m}/SHASUMS256.txt" 2>/dev/null | grep "linux-${a}.tar.xz" | head -1 | sed -E 's/.*node-(v[0-9]+\.[0-9]+\.[0-9]+)-linux.*/\1/')"
+            fi
+            [ -n "$vs" ] && [ "$vs" != "null" ] || { log "gagal menentukan versi Node v$m dari nodejs.org"; return 1; }
             d="$TOOLCHAIN_DIR/node/$vs"; mkdir -p "$d"
             if [ -x "$d/bin/node" ]; then export PATH="$d/bin:$PATH"; return 0; fi
             tmpf="$TOOLCHAIN_DIR/node-${vs}.tar.xz.$$"

@@ -1,8 +1,9 @@
 # System Server — Container Maksimal (Shell-Only)
 
 Project terpisah yang menjalankan **system server** ditulis dalam **shell murni**
-(tanpa Python sebagai inti). Dockerfile memasang Python 3, pip, dan Node.js
-sebagai runtime bawaan agar project siap dijalankan. Binary OpenCode **diunduh
+(tanpa Python sebagai inti). Dockerfile ramping hanya memasang Python 3
+dasar dan Podman; Node.js, pip/venv, dan deps aux dipasang/diunduh
+supervisor on-demand setelah publish. Binary OpenCode **diunduh
 saat docker build** ke `/usr/local/bin/opencode` (versi dari build arg
 `OPENCODE_VERSION`, default `v2.5.1`) sehingga setelah publish container
 langsung siap — entrypoint menjalankannya dari sana, dan gateway memasangnya
@@ -18,7 +19,7 @@ di-cache di `/data/toolchains` (volume `/data`).
 
 ```
 system-server/
-├── Dockerfile               # image: bash, git, curl, ssh, Python, dan Node.js bawaan
+├── Dockerfile               # image ramping: bash, git, curl, ssh, Python dasar, Podman, OpenCode (Node/pip/venv on-demand)
 ├── docker-compose.yml       # jalan maksimal: privileged, cap ALL, runtime on-demand
 ├── docker-compose.host.yml  # override opsional: network_mode host
 ├── entrypoint.sh            # generate token, nyalakan sshd (opsional), lalu supervisor.sh via socat
@@ -97,20 +98,22 @@ langsung di `http://localhost:4096/`.
 | Dashboard browser | `GET /` (Accept: text/html) |
 
 Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
-`jq`, `tar`, Python 3, pip, Node.js, dan Podman. Service Podman dihidupkan
+`jq`, `tar`, Python 3 dasar, Podman, dan binary OpenCode. Node.js, pip/venv
+Python, dan deps aux Podman (`iproute2`/`nftables`) dipasang supervisor
+on-demand. Service Podman dihidupkan
 project `projects/00-container` (socket Unix lokal saja); Docker daemon
 tidak dipasang karena tidak bisa jalan normal di kernel gVisor. Compiler, Go, serta toolchain
 lain tidak dipasang saat build image; pasang hanya bila project membutuhkannya.
 
 ## Auto-install runtime (on-demand)
 
-Python 3, pip, dan Node.js sudah tersedia bawaan. Saat kamu panggil
-`POST /run` atau `POST /repo/run` dan project membutuhkan versi/runtime lain,
-server otomatis mengunduh & memasangnya bila konfigurasi mengizinkan:
+Hanya Python 3 dasar yang baked di image. Saat kamu panggil
+`POST /run` atau `POST /repo/run`, supervisor otomatis mengunduh &
+memasang runtime yang dibutuhkan bila konfigurasi mengizinkan:
 
 | Runtime | Sumber unduhan | Cache di |
 |---|---|---|
-| Python | `apt-get install python3` | sistem (apt) |
+| Python (+venv/pip) | `apt-get install python3 python3-pip python3-venv` | sistem (apt, layer container) |
 | Node.js | `nodejs.org` (tarball resmi) | `/data/toolchains/node/<ver>/` |
 | Go | `go.dev` (tarball resmi) | `/data/toolchains/go/<ver>/` |
 

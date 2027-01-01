@@ -2,13 +2,14 @@
 # ============================================================================
 # System Server — Dockerfile SLIM + auto-install runtime on-demand
 #
-# Image memasang utilitas server, Python, Node.js, dan Podman langsung saat
-# build, agar project container (projects/00-container) tidak perlu apt-get
-# saat container start. Docker (dockerd) sengaja TIDAK dipasang: di kernel
-# gVisor daemon bisa dipaksa naik tetapi `docker run` gagal (runc tidak bisa
-# mount cgroup) — runtime container yang dipakai adalah Podman (crun).
-# Go, compiler, dan toolchain tambahan tidak dipasang saat build; runtime
-# yang didukung dipasang otomatis ketika project membutuhkannya.
+# Image ramping: hanya utilitas inti server, Python3 dasar, Podman, dan
+# binary OpenCode yang baked. Node.js, pip/venv Python, dan deps aux Podman
+# (iproute2/nftables) TIDAK baked — supervisor memasangnya on-demand setelah
+# publish (Node/Go ke cache /data/toolchains, paket apt via ensure_runtime /
+# ensure_packages), jadi image kecil dan tidak mengunduh ulang tiap publish.
+# Docker (dockerd) sengaja TIDAK dipasang: di kernel gVisor daemon bisa
+# dipaksa naik tetapi `docker run` gagal (runc tidak bisa mount cgroup) —
+# runtime container yang dipakai adalah Podman (crun).
 # Catatan: binary dockerd/podman di image hanya jadi bahan; daemon hanya
 # masuk akal dijalankan di container privileged (docker-compose.yml) dan
 # dihidupkan project 00-container, bukan oleh entrypoint itu sendiri.
@@ -20,14 +21,12 @@
 # bila binary baked tidak ada.
 #
 # Build args:
-#   NODE_MAJOR: versi Node.js bawaan (default 22)
 #   OPENCODE_VERSION: versi OpenCode yang diunduh saat build (default v2.5.1)
 #   OPENCODE_SHA256: pin sha256 tarball rilis (default kosong = tanpa verifikasi)
 # ============================================================================
 FROM debian:bookworm-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG NODE_MAJOR=22
 ARG TARGETARCH
 ARG OPENCODE_VERSION=v2.5.1
 ARG OPENCODE_SHA256=
@@ -45,26 +44,21 @@ ENV PYTHONUNBUFFERED=1 \
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# --- Dependensi server dan runtime bawaan -----------------------------------
+# --- Dependensi server inti (ramping; sisanya on-demand via supervisor) -------
+# Sengaja TIDAK di sini: gnupg (hanya untuk repo NodeSource), nodejs+npm
+# (ensure_runtime mengunduh ke /data/toolchains), python3-pip/python3-venv
+# (ensure_runtime memasangnya bila project membutuhkannya), iproute2/nftables
+# (ensure_packages supervisor memasangnya saat runtime bila kurang).
+# iptables/uidmap/slirp4netns/fuse-overlayfs tidak ditulis eksplisit karena
+# itu Depends keras paket podman di Debian — apt tetap memasangnya sebagai
+# dependensi podman core yang dipertahankan.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git gnupg \
+        ca-certificates curl git \
         openssh-server openssh-client \
         bash socat jq tar xz-utils util-linux \
-        python3 python3-pip python3-venv \
-        iproute2 iptables nftables uidmap slirp4netns fuse-overlayfs \
+        python3 \
         podman \
         && apt-get clean && rm -rf /var/lib/apt/lists/*
-
-# --- Runtime Node.js bawaan untuk project yang tidak perlu versi khusus -------
-RUN mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
-        > /etc/apt/sources.list.d/nodesource.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends nodejs \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
 
 # --- Binary OpenCode: diunduh saat build, publish langsung siap ---------------
 RUN set -eu; \
