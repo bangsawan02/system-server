@@ -603,22 +603,25 @@ start_project_background() {
 }
 
 restart_container_supervisor_if_changed() {
-    # Supervisor 00-container yang sedang jalan tidak membaca ulang run.sh
-    # dari disk. Bila hash run.sh di repo (hasil sync) berbeda dari yang
-    # dicatat supervisor saat start, restart prosesnya di sini agar loop
-    # berikutnya memuat kode terbaru (termasuk project container baru).
-    local runsh="$SYSTEM_REPO_DIR/projects/00-container/run.sh"
+    # Process manager 00-container (run.sh + manager.js + package.json) tidak
+    # membaca ulang kodenya sendiri dari disk. Bila hash gabungan berubah,
+    # restart prosesnya agar kode manager terbaru langsung aktif.
+    local base="$SYSTEM_REPO_DIR/projects/00-container"
     local statedir="${CONTAINER_STATE_DIR:-/data/container-runtime}"
     local hashfile="$statedir/run-supervisor.sha256"
-    local cur stored found pid
-    [ -f "$runsh" ] || return 0
-    cur="$(sha256sum "$runsh" 2>/dev/null | awk '{print $1}')"
+    local cur stored found pid _f
+    [ -f "$base/run.sh" ] || return 0
+    cur="$({
+        for _f in "$base/run.sh" "$base/manager.js" "$base/package.json"; do
+            if [ -f "$_f" ]; then sha256sum "$_f"; fi
+        done
+    } | sha256sum | awk '{print $1}')"
     [ -n "$cur" ] || return 0
     found="$(find_project_pid "projects/00-container")" || return 0
     stored="$(cat "$hashfile" 2>/dev/null || true)"
     [ "$stored" = "$cur" ] && return 0
     pid="${found%% *}"
-    log "run.sh 00-container berubah — restart supervisor pid $pid"
+    log "manager 00-container berubah — restart supervisor pid $pid"
     kill_project_pid "$pid" || true
     rm -f "$SYSTEM_REPO_DIR/.system-server/pids/$(project_key "projects/00-container").pid" \
           "$SYSTEM_REPO_DIR/.system-server/pids/$(legacy_project_key "projects/00-container").pid"
@@ -652,6 +655,9 @@ auto_run_projects() {
             log "project berjalan: $project (pid $PROJECT_PID)"
         elif [ "$rc" = "2" ]; then
             log "project sudah berjalan: $project (pid $PROJECT_PID)"
+            if [ "$project" = "projects/00-container" ] && [ -f "$d/manager.js" ] && command -v node >/dev/null 2>&1; then
+                node "$d/manager.js" reload >/dev/null 2>&1 || true
+            fi
         else
             log "gagal menjalankan project: $project" >&2
             fail=1
@@ -701,7 +707,7 @@ handle() {
                     [ -n "$diskws" ] || diskws='-'
                     routes_rows=""
                     if [ -f "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" ]; then
-                        routes_rows="$(jq -r 'to_entries[] | "<tr><td><a href=\"\(.key|@html)/\">\(.key|@html)/</a></td><td>Container project (127.0.0.1:\(.value))</td></tr>"' "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" 2>/dev/null)"
+                        routes_rows="$(jq -r 'to_entries[] | "<tr><td><a href=\"\(.key|@html)/\">\(.key|@html)/</a></td><td>Proyek aktif (127.0.0.1:\(.value))</td></tr>"' "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" 2>/dev/null)"
                     fi
                     html="$(cat <<'HTMLEOF'
 <!DOCTYPE html>
@@ -763,13 +769,13 @@ td,th{padding:0.35rem;font-size:0.85rem}
 <tr><td><a href="/xray">/xray</a></td><td>Info cara pakai Xray (statis dari front-proxy)</td></tr>
 ROUTES_PLACEHOLDER
 </table></div>
-<p class="hint">Baris project berasal dari <code>routes.json</code> yang ditulis supervisor 00-container. API system-server (Bearer/cookie sesi): <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
+<p class="hint">Baris project berasal dari <code>routes.json</code> yang ditulis process manager npm/Node.js (<code>projects/00-container</code>). API system-server (Bearer/cookie sesi): <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
 <button id="syncBtn">Sinkronkan Repo Sekarang</button>
 <div class="run-row">
 <input id="projectInput" type="text" value="projects/00-container" aria-label="Path project di repo hasil sync">
 <button id="runBtn">Sync + Jalankan</button>
 </div>
-<p class="hint">Path project relatif terhadap repo hasil sync. Khusus <code>projects/00-container</code>, tombol ini men-restart supervisor-nya (gateway /oc dan Xray mati sesaat) agar kode baru termuat.</p>
+<p class="hint">Path project relatif terhadap repo hasil sync. Untuk <code>projects/00-container</code>, cukup klik tombol ini untuk sync + reload/restart process manager npm (tanpa build image).</p>
 <div id="result"></div>
 <script>
 const token = "TOKEN_PLACEHOLDER";
@@ -816,7 +822,7 @@ document.getElementById("runBtn").onclick = async () => {
   const res = document.getElementById("result");
   const project = (document.getElementById("projectInput").value || "").trim() || "projects/00-container";
   const isContainer = project === "projects/00-container";
-  if (isContainer && !confirm("Sinkronkan repo lalu restart supervisor 00-container? Gateway (/oc) dan Xray akan mati sesaat sampai container naik lagi.")) return;
+  if (isContainer && !confirm("Sinkronkan repo lalu restart process manager 00-container? Layanan aktif akan restart singkat tanpa build image.")) return;
   btn.disabled = true; syncBtn.disabled = true;
   res.style.display = "block";
   const lines = ["1. Sinkronisasi repo..."];
@@ -878,7 +884,7 @@ HTMLEOF
                     rt="${rt}}"; send_json 200 "{\"name\":\"system-server\",\"version\":\"shell-1.0.0\",\"port\":$PORT,\"workspace_dir\":\"$(printf '%s' "$WORKSPACE_DIR" | json_escape)\",\"toolchain_dir\":\"$(printf '%s' "$TOOLCHAIN_DIR" | json_escape)\",\"runtimes\":$rt}";;
                 /tools)
                     local tl="{"; local first=1 n
-                    for n in python3 node go gcc make curl wget git ssh docker docker-compose; do command -v "$n" >/dev/null 2>&1 && { [ $first -eq 1 ] && first=0 || tl="${tl},"; tl="${tl}\"$n\":true"; }; done
+                    for n in python3 node npm go gcc make curl wget git ssh docker docker-compose; do command -v "$n" >/dev/null 2>&1 && { [ $first -eq 1 ] && first=0 || tl="${tl},"; tl="${tl}\"$n\":true"; }; done
                     tl="${tl}}"; send_json 200 "{\"tools\":$tl}";;
                 /files/list)
                     local t; t="$(resolve_path "$(get_query_val 'path')")"

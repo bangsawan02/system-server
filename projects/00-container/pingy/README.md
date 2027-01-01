@@ -1,4 +1,4 @@
-# Pingy Lite — container `ss-pingy` di 00-container
+# Pingy Lite — proyek `pingy` di 00-container
 
 Report website ala pingy.io dari **satu lokasi** (host ini): DNS +
 perbandingan authoritative, TCP ping/port check (open/closed/filtered),
@@ -6,12 +6,12 @@ timing HTTP (DNS → TCP → TLS → TTFB), SSL/TLS, domain/RDAP — plus mode
 monitor `--watch` + webhook bila dijalankan manual di luar container.
 
 Satu file `pingy.js`, tanpa dependensi npm. Di system-server ia berjalan
-sebagai container Podman `ss-pingy` yang dibangun dan diawasi supervisor
+sebagai proses Node.js native yang diawasi process manager npm
 (`projects/00-container/run.sh`), mengikuti pola `ss-gateway`/`ss-xray`.
 
 | Hal | Nilai |
 |---|---|
-| Image | `localhost/ss-projects:latest` (image bersama 00-container, `Containerfile.shared`: alpine + nodejs; `pingy.js` di-COPY dari folder ini) |
+| Image | Native Node.js 22 (tanpa image container; dijalankan langsung dari folder ini) |
 | Port | `5056` (env `PINGY_PORT`), network host |
 | Akses langsung | `http://localhost:5056/` di host (mode bridge: mapping loopback di `docker-compose.yml`) |
 | Akses publish satu port | `http://<host>:8000/pingy/` lewat `front-proxy.py` (prefix di-strip) |
@@ -33,7 +33,7 @@ sebagai container Podman `ss-pingy` yang dibangun dan diawasi supervisor
 ## Catatan
 
 - Stateless: tidak perlu volume. Log container dibaca lewat supervisor
-  (`podmanw logs ss-pingy`).
+  (`npm run logs -- pingy`).
 - Karena network host, hasil TCP check adalah kondisi egress host ini —
   port yang di-drop firewall host akan tampil `filtered` (timeout),
   bukan `closed`.

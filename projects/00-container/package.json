@@ -1,0 +1,17 @@
+{
+  "name": "system-server-projects",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Process manager native Node.js/npm untuk proyek di projects/00-container (tanpa Podman/image)",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node manager.js start",
+    "restart": "node manager.js restart",
+    "reload": "node manager.js reload",
+    "stop": "node manager.js stop",
+    "status": "node manager.js status",
+    "logs": "node manager.js logs"
+  }
+}

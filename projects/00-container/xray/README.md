@@ -1,7 +1,7 @@
 # Xray — VLESS + REALITY + Vision
 
-Project proxy yang dijalankan supervisor 00-container sebagai container
-`ss-xray` (`run.sh` ini adalah entrypoint di dalam containernya):
+Project proxy yang dijalankan supervisor 00-container sebagai proses native
+(`run.sh` dijalankan langsung oleh `manager.js`):
 
 ```
 projects/00-container/xray/
@@ -95,12 +95,10 @@ Docker adalah aksi host saat container dibuat. Jadi:
   recreate dengan `docker-compose.host.yml` di host.
 
 Catatan: supervisor 00-container memeriksa container tiap 5 detik —
-container `ss-xray` yang mati/exited dinyalakan lagi otomatis, dan
-perubahan kode/config di folder ini terdeteksi dari hash spec+konteks
-image bersama sehingga container di-recreate dan image bersama
-(`Containerfile.shared`) di-rebuild setelah sync (tanpa republish image
-utama). Image-nya satu untuk semua proyek 00-container
-(`localhost/ss-projects`), command xray-nya `sh …/xray/run.sh`.
+proses `xray` yang mati dinyalakan lagi otomatis, dan
+perubahan kode/config di folder ini terdeteksi dari hash spec per proyek
+sehingga hanya `xray` yang di-restart (tanpa build image dan tanpa
+mengganggu proyek lain). Restart manual: `npm run restart -- xray`.
 
 ## Akses dari host — mode host network
 

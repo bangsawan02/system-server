@@ -1,9 +1,8 @@
 # System Server — Container Maksimal (Shell-Only)
 
 Project terpisah yang menjalankan **system server** ditulis dalam **shell murni**
-(tanpa Python sebagai inti). Dockerfile ramping hanya memasang Python 3
-dasar dan Podman; Node.js, pip/venv, dan deps aux dipasang/diunduh
-supervisor on-demand setelah publish. Binary OpenCode **diunduh
+(tanpa Python sebagai inti). Image berbasis **Ubuntu Jammy** memasang Python 3 dasar, **Node.js 22 LTS + npm**,
+dan binary OpenCode — **tanpa Podman** dan **tanpa build/import container image** saat runtime. Binary OpenCode **diunduh
 saat docker build** ke `/usr/local/bin/opencode` (versi dari build arg
 `OPENCODE_VERSION`, default `v2.5.1`) sehingga setelah publish container
 langsung siap — entrypoint menjalankannya dari sana, dan gateway memasangnya
@@ -19,7 +18,7 @@ di-cache di `/data/toolchains` (volume `/data`).
 
 ```
 system-server/
-├── Dockerfile               # image ramping: bash, git, curl, ssh, Python dasar, Podman, OpenCode (Node/pip/venv on-demand)
+├── Dockerfile               # Ubuntu Jammy: bash, git, curl, ssh, Python 3, Node.js 22 + npm, OpenCode (tanpa Podman)
 ├── docker-compose.yml       # jalan maksimal: privileged, cap ALL, runtime on-demand
 ├── docker-compose.host.yml  # override opsional: network_mode host
 ├── entrypoint.sh            # generate token, nyalakan sshd (opsional), lalu supervisor.sh via socat
@@ -101,22 +100,14 @@ langsung di `http://localhost:4096/`.
 | Dashboard browser | `GET /` (login gate `/login`, info sistem, tombol Sync + Jalankan) |
 
 Di dalam container tersedia bawaan: `bash`, `curl`, `git`, `ssh`, `socat`,
-`jq`, `tar`, Python 3 dasar, Podman, dan binary OpenCode. Node.js dan
-pip/venv Python dipasang supervisor on-demand; `iproute2`/`nftables`
-sengaja tidak dipasang (semua container project host-network, tidak ada
-jalur boot yang membutuhkannya — memasangnya tiap cold start adalah
-penyebab publish terasa sampai 4 menit). Build ulang Docker memakai
-cache-mount BuildKit (arsip apt + tarball OpenCode) agar unduhan tidak
-diulang selama cache builder masih ada. Build utama hanya membawa
-OpenCode native (+ `front-proxy.py` sebagai proxy native sementara port
-publish); proyek Podman tidak di-build saat docker build — setelah
-publish, supervisor 00-container membangun **satu** image bersama
-(`projects/00-container/Containerfile.shared`, base alpine) dari repo
-hasil sync dan menjalankan semua proyek darinya, dengan ss-front-proxy
-mengambil alih port publish dari proses native sementara.
-Service Podman dihidupkan
-project `projects/00-container` (socket Unix lokal saja); Docker daemon
-tidak dipasang karena tidak bisa jalan normal di kernel gVisor. Compiler, Go, serta toolchain
+`jq`, `tar`, Python 3, **Node.js 22 LTS + npm**, dan binary OpenCode.
+**Tidak ada Podman**, tidak ada Docker daemon, dan tidak ada build/import image
+tambahan saat runtime. Build Docker memakai cache-mount BuildKit (arsip apt,
+tarball Node.js, dan tarball OpenCode). Setelah start, `projects/00-container/manager.js`
+(dijalankan via `run.sh` / npm scripts) langsung menjalankan `front-proxy`, `gateway`,
+`pingy`, `xray`, dan proyek baru secara native.
+Untuk menambah atau merestart proyek baru cukup gunakan:
+`npm run reload`, `npm run restart -- <nama>`, `npm run status`, atau `npm run logs -- <nama>`. Compiler, Go, serta toolchain
 lain tidak dipasang saat build image; pasang hanya bila project membutuhkannya.
 
 ## Auto-install runtime (on-demand)
@@ -173,7 +164,7 @@ Folder project dikenali dari penanda berikut:
 | Node | `package.json` | `npm install` + `npm start` (fallback tanpa script start: `node <entry>`) |
 | Shell / SSH | `*.sh` | `bash <entry dikenal / satu-satunya .sh>` |
 | Go | `go.mod` | `go run .` |
-| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (butuh daemon Docker; image ini hanya Podman — lihat `projects/00-container`) |
+| Docker | `docker-compose*.yml` / `.yaml` | `docker compose up -d` (opsional, butuh daemon Docker eksternal; default proyek memakai proses native npm — lihat `projects/00-container`) |
 
 ```bash
 TOKEN=token-kamu; BASE=http://localhost:8000
@@ -236,10 +227,10 @@ system-server/
 | `OPENCODE_VERSION` | `v2.5.1` | Versi binary OpenCode yang diunduh **saat docker build** ke `/usr/local/bin/opencode` (ganti = rebuild) |
 | `OPENCODE_SHA256` | (kosong) | Pin sha256 tarball rilis OpenCode (kosong = tanpa verifikasi saat build) |
 | `OPENCODE_BIN` | (kosong) | Override path binary OpenCode (default kosong = binary baked di image) |
-| `ENABLE_PINGY` | `1` | Jalankan Pingy Lite sebagai container `ss-pingy` di 00-container |
-| `PINGY_PORT` | `5056` | Port container `ss-pingy` (juga route `/pingy/` di front-proxy) |
+| `ENABLE_PINGY` | `1` | Jalankan Pingy Lite di `projects/00-container/pingy` |
+| `PINGY_PORT` | `5056` | Port `pingy` (juga route `/pingy/` di front-proxy) |
 | `PINGY_TOKEN` | (kosong) | Token API Pingy (kosong = teruskan `SERVER_TOKEN`) |
-| `FRONT_PROXY_PORT` | (kosong) | Port publish container `ss-front-proxy` (kosong = ikuti env `PORT` platform, lalu 8000) |
+| `FRONT_PROXY_PORT` | (kosong) | Port publish `front-proxy` (kosong = ikuti env `PORT` platform, lalu 8000) |
 
 ## Troubleshooting
 

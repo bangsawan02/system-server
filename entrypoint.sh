@@ -32,15 +32,11 @@ if [ -z "${SERVER_TOKEN:-}" ]; then
   fi
 fi
 
-# --- 1b) Front-proxy native sementara (port publish) --------------------------
-# Port publish langsung dilayani proses native dari image utama begitu
-# container start — tidak menunggu supervisor membangun image bersama di
-# Podman. Build utama hanya membawa proyek ini (front-proxy.py) sebagai
-# proxy sementara + OpenCode native; proyek lain dibangun supervisor
-# setelah publish menjadi satu image bersama, lalu ss-front-proxy
-# container mengambil alih port yang sama (supervisor menghentikan
-# proses ini lewat pidfile di bawah). Matikan dengan
-# ENABLE_FRONT_PROXY_NATIVE=0.
+# --- 1b) Front-proxy native (port publish) ------------------------------------
+# Port publish langsung dilayani front-proxy.py native begitu container start
+# tanpa menunggu sync/Podman. manager.js mempertahankan proses ini bila kode
+# repo identik, dan hanya merestartnya bila front-proxy.py atau port berubah.
+# Matikan dengan ENABLE_FRONT_PROXY_NATIVE=0.
 FRONT_NATIVE_PID=""
 if [ "${ENABLE_FRONT_PROXY_NATIVE:-1}" = "1" ] && [ -f /app/front-proxy.py ]; then
   _front_port="${FRONT_PROXY_PORT:-${PORT:-8000}}"
@@ -53,7 +49,9 @@ if [ "${ENABLE_FRONT_PROXY_NATIVE:-1}" = "1" ] && [ -f /app/front-proxy.py ]; th
   FRONT_NATIVE_PID=$!
   mkdir -p "$_state_dir" 2>/dev/null || true
   printf '%s\n' "$FRONT_NATIVE_PID" > "$_state_dir/native-front-proxy.pid" 2>/dev/null || true
-  echo "[entrypoint] front-proxy native sementara di port $_front_port (pid $FRONT_NATIVE_PID) — akan diambil alih ss-front-proxy setelah image bersama dibangun supervisor"
+  printf '%s\n' "$_front_port" > "$_state_dir/native-front-proxy.port" 2>/dev/null || true
+  sha256sum /app/front-proxy.py 2>/dev/null | awk '{print $1}' > "$_state_dir/native-front-proxy.sha256" 2>/dev/null || true
+  echo "[entrypoint] front-proxy native aktif di port $_front_port (pid $FRONT_NATIVE_PID)"
 fi
 
 # --- 2) Sync repo project saat startup --------------------------------------
@@ -238,14 +236,11 @@ socat "TCP-LISTEN:${SYSTEM_PORT:-8001},bind=127.0.0.1,fork,reuseaddr" \
     EXEC:/app/supervisor.sh &
 SOCAT_PID=$!
 
-# --- 7) Front-proxy: native sementara -> container ss-front-proxy -------------
-# Port publish (${PORT:-8000}) pertama dilayani front-proxy native
-# sementara dari image utama (langkah 1b, langsung naik). Supervisor
-# 00-container membangun satu image bersama untuk semua proyek Podman;
-# begitu ss-front-proxy siap, supervisor menghentikan proses native
-# (pidfile native-front-proxy.pid) dan container mengambil alih port
-# publish yang sama. Rute /oc, /pingy, path system dilayaninya persis
-# sama di kedua fase (sama-sama membaca routes.json yang sama).
+# --- 7) Pengawasan proses native (tanpa Podman / container image) -------------
+# Port publish (${PORT:-8000}) dilayani front-proxy.py native (langkah 1b).
+# manager.js (projects/00-container) menjalankan proyek lain (gateway, pingy,
+# xray, dan proyek npm/node/python/sh baru) langsung sebagai proses native dan
+# hanya me-restart front-proxy bila file front-proxy.py/port di repo berubah.
 
 trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; [ -n "$FRONT_NATIVE_PID" ] && kill "$FRONT_NATIVE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
 
