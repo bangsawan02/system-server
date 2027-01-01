@@ -69,6 +69,12 @@ services:
       # Sinkronisasi otomatis saat container hidup (cek commit baru ke GitHub).
       AUTO_SYNC_ENABLED: "1"
       AUTO_SYNC_INTERVAL: "300"
+      # Backup database OpenCode ke GitHub (project opencode-backup; detail di .env.example).
+      # Bisa juga diatur runtime lewat settings.json di OPENCODE_BACKUP_DIR.
+      OPENCODE_BACKUP_GITHUB: "${OPENCODE_BACKUP_GITHUB:-1}"
+      OPENCODE_BACKUP_REPO: "${OPENCODE_BACKUP_REPO:-}"
+      OPENCODE_BACKUP_INTERVAL_SEC: "${OPENCODE_BACKUP_INTERVAL_SEC:-600}"
+      OPENCODE_BACKUP_DIR: "${OPENCODE_BACKUP_DIR:-/data/opencode-backup}"
       # Sumber repo project yang di-sync (kosong = default GitHub di repo-sync.sh).
       # Set SYSTEM_REPO_URL=file:///src untuk menjalankan kode dari checkout ini.
       SYSTEM_REPO_URL: "${SYSTEM_REPO_URL:-}"

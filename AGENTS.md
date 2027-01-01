@@ -47,3 +47,10 @@ npm run logs -- pingy          # lihat log proyek
   gabungan `run.sh`, `manager.js`, dan `package.json`.
 - Tanpa akses push ke GitHub: set `SYSTEM_REPO_URL=file:///src` di `.env`
   (compose memount `./:/src:ro`) supaya project dijalankan dari checkout lokal.
+- Backup DB OpenCode ke GitHub ditangani project `opencode-backup`
+  (snapshot online berkala ke repo privat terpisah di clone
+  `/data/opencode-backup`, **bukan** ke repo ini — repo ini di-reset-hard
+  saat sync). Restore lewat tombol di dashboard project itu
+  (siklus berhenti-start proses OpenCode saja; container tidak restart)
+  atau CLI saat OpenCode mati; jangan pernah menukar `opencode.db` saat
+  proses OpenCode hidup di luar siklus itu.

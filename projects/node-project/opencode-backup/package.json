@@ -1,0 +1,16 @@
+{
+  "name": "opencode-backup",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Backup/restore otomatis database SQLite OpenCode ke GitHub (repo privat terpisah, snapshot online berkala + restore via hook entrypoint)",
+  "main": "backup.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node backup.js serve",
+    "backup": "node backup.js backup",
+    "restore": "node backup.js restore",
+    "status": "node backup.js status"
+  }
+}

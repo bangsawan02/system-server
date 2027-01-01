@@ -1,0 +1,15 @@
+# State runtime project ini hidup di /data/opencode-backup (volume
+# persisten), BUKAN di folder project. Baris berikut hanya jaring
+# pengaman: snapshot database tidak boleh pernah ter-commit ke repo
+# system-server, apa pun OPENCODE_BACKUP_DIR yang dikonfigurasi.
+node_modules/
+*.db
+*.db-*
+*.db.gz
+state.json
+settings.json
+repo/
+repo.old-*/
+.tmp/
+pre-restore/
+backup.lock/
