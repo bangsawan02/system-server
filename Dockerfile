@@ -32,6 +32,59 @@
 #   OPENCODE_VERSION: versi OpenCode yang diunduh saat build (default v2.5.1)
 #   OPENCODE_SHA256: pin sha256 tarball rilis (default kosong = tanpa verifikasi)
 # ============================================================================
+# --- Stage bake image Podman bersama (ss-projects) ----------------------------
+# Dulu image bersama dibangun supervisor SETELAH publish di dalam Podman
+# (gVisor + storage vfs): pull python:3.12-alpine + `apk add` + commit layer
+# di sana lambat sekali — selama itu gateway/pingy/front-proxy container
+# belum jalan dan semua rutenya 502. Sekarang rootfs yang sama di-bake di
+# sini (builder cepat, apk ter-cache antar-build), diekspor jadi satu
+# tarball /ss-shared.tar.gz, dan runtime cukup `podman import` lokal —
+# tanpa jaringan, tanpa apk, tanpa build di dalam publish.
+FROM python:3.12-alpine AS ss-shared
+
+RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
+    apk add --no-cache bash curl ca-certificates nodejs
+
+ENV PYTHONUNBUFFERED=1 \
+    GATEWAY_SKIP_OPENCODE_DOWNLOAD=1
+
+# Seluruh folder 00-container jadi isi image bersama (cerminan layout repo).
+# Artefak berat/sampah runtime dibuang di sini (sama seperti .containerignore
+# versi build lama): binary opencode gateway, binary xray lokal, cache, log.
+COPY projects/00-container /app/projects/00-container
+# Hash konteks persis seperti shared_context_hash() di run.sh supervisor
+# (find terurut + sha256sum per file, pola eksklusi yang sama). Ditulis ke
+# sidecar /ss-shared.tar.gz.ctxhash; runtime hanya mengimport tarball baked
+# bila hash repo hasil sync sama dengan sidecar ini — selain itu fallback
+# ke build Podman biasa. Dihitung SEBELUM pembersihan artefak di bawah.
+RUN dir=/app/projects/00-container; \
+    find "$dir" -type f \
+        -not -path "$dir/.git/*" \
+        -not -path "$dir/gateway/opencode/*" \
+        -not -path "$dir/__pycache__/*" -not -path "$dir/*/__pycache__/*" \
+        -not -path "$dir/.cache/*" -not -path "$dir/*/.cache/*" \
+        -not -path "$dir/run/*" -not -path "$dir/bin/*" \
+        -not -path "$dir/data/*" -not -path "$dir/*/data/*" \
+        -not -path "$dir/xray/xray" \
+        -not -name '*.log' -not -name '*.pyc' -not -name '*.sock' \
+        -size -10M -print0 2>/dev/null \
+    | LC_ALL=C sort -z \
+    | while IFS= read -r -d '' _f; do \
+          printf '%s=' "${_f#$dir/}"; \
+          sha256sum "$_f" 2>/dev/null; \
+      done | sha256sum | awk '{print $1}' > /ss-shared.tar.gz.ctxhash \
+    && cat /ss-shared.tar.gz.ctxhash
+RUN find /app/projects/00-container \
+        \( -path '*/gateway/opencode' -o -path '*/xray/xray' \
+           -o -name __pycache__ -o -name .cache -o -name '*.pyc' \
+           -o -name '*.log' -o -name '*.sock' \) -exec rm -rf {} + 2>/dev/null; \
+    rm -rf /app/projects/00-container/run /app/projects/00-container/bin \
+           /app/projects/00-container/data 2>/dev/null; \
+    tar --exclude='./ss-shared.tar.gz' --exclude='./proc' --exclude='./sys' \
+        --exclude='./dev' --exclude='./tmp' -cf - -C / . \
+        | gzip -1 > /ss-shared.tar.gz \
+    && ls -lh /ss-shared.tar.gz
+
 FROM debian:bookworm-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -125,6 +178,10 @@ COPY repo-sync.sh /app/repo-sync.sh
 # setelah publish — termasuk ss-front-proxy yang kemudian mengambil alih
 # port publish dari proses native sementara ini.
 COPY projects/00-container/front-proxy/front-proxy.py /app/front-proxy.py
+# Rootfs image bersama baked (di-import supervisor via `podman import`
+# saat runtime — jalur cepat; build Podman lama hanya jadi fallback).
+COPY --from=ss-shared /ss-shared.tar.gz /app/ss-shared.tar.gz
+COPY --from=ss-shared /ss-shared.tar.gz.ctxhash /app/ss-shared.tar.gz.ctxhash
 
 RUN chmod +x /entrypoint.sh /app/supervisor.sh /app/repo-sync.sh \
     && mkdir -p /workspace /data/ssh /root/.ssh /run/sshd \

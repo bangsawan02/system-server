@@ -374,6 +374,23 @@ build_shared_image() {
     if [ "$stored_hash" = "$SHARED_CTX_HASH" ] && "$PODMANW" image exists "$SHARED_IMG" 2>/dev/null; then
         return 0
     fi
+    # Jalur cepat: image bersama sudah di-bake ke image utama saat Docker
+    # build (stage ss-shared di Dockerfile -> /app/ss-shared.tar.gz).
+    # Import lokal ini jauh lebih cepat daripada pull base image + apk add
+    # + build di dalam Podman/gVisor (yang selama ini bikin rute 502 lama),
+    # dan tidak butuh jaringan. Hanya dipakai bila hash konteks cocok
+    # dengan yang dicatat Dockerfile saat bake; selain itu fallback build.
+    if [ "${SS_SHARED_FAST_IMPORT:-1}" = "1" ] && [ -s "${SS_SHARED_TARBALL:-/app/ss-shared.tar.gz}" ] \
+        && [ -f "${SS_SHARED_TARBALL:-/app/ss-shared.tar.gz}.ctxhash" ] \
+        && [ "$(cat "${SS_SHARED_TARBALL:-/app/ss-shared.tar.gz}.ctxhash" 2>/dev/null)" = "$SHARED_CTX_HASH" ]; then
+        log "mengimport image bersama baked dari ${SS_SHARED_TARBALL:-/app/ss-shared.tar.gz} (jalur cepat, tanpa build)"
+        if "$PODMANW" import "${SS_SHARED_TARBALL:-/app/ss-shared.tar.gz}" "$SHARED_IMG" >>"$STATE_DIR/build.log" 2>&1; then
+            printf '%s\n' "$SHARED_CTX_HASH" > "$STATE_DIR/shared-image.hash" 2>/dev/null || true
+            log "image bersama $SHARED_IMG siap via import baked (konteks ${SHARED_CTX_HASH})"
+            return 0
+        fi
+        log "import baked GAGAL, lanjut ke build Podman biasa"
+    fi
     build_image_if_missing "$SHARED_IMG" "$REPO_DIR/projects/00-container" "$cf" 1 || return 1
     printf '%s\n' "$SHARED_CTX_HASH" > "$STATE_DIR/shared-image.hash" 2>/dev/null || true
     log "image bersama $SHARED_IMG siap (konteks ${SHARED_CTX_HASH})"
