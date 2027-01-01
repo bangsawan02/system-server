@@ -197,9 +197,12 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
       head_file="/data/.system-server-sync-head"
       old="$(cat "$head_file" 2>/dev/null || echo '')"
       if [ "$head" != "$old" ]; then
-        printf '%s' "$head" > "$head_file"
         echo "[auto-sync] repo berubah ($head), menjalankan project baru"
-        /app/supervisor.sh --auto-run-projects || true
+        if /app/supervisor.sh --auto-run-projects; then
+          printf '%s' "$head" > "$head_file"
+        else
+          echo "[auto-sync] PERINGATAN: auto-run gagal — head tidak dicatat, ditry lagi siklus berikutnya" >&2
+        fi
       fi
     done
   ) &
@@ -220,6 +223,7 @@ SOCAT_PID=$!
 
 trap 'kill "$SOCAT_PID" 2>/dev/null; [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT HUP
 
+SUP_RETRY_AT=0
 while kill -0 "$SOCAT_PID" 2>/dev/null; do
   if [ "$OPENCODE_WANTED" = "1" ] && { [ -z "$OPENCODE_PID" ] || ! kill -0 "$OPENCODE_PID" 2>/dev/null; }; then
     echo "[entrypoint] OpenCode berhenti, mencoba restart ..."
@@ -232,6 +236,20 @@ while kill -0 "$SOCAT_PID" 2>/dev/null; do
       [ -n "$OPENCODE_PID" ] && kill "$OPENCODE_PID" 2>/dev/null
       OPENCODE_PID=""
       sleep 5
+    fi
+  fi
+  # Watchdog leader supervisor 00-container: bila mati, start ulang via
+  # auto-run (yang juga me-restart bila hash run.sh berubah). Dibatasi
+  # satu percobaan per 30 detik agar tidak spawn berulang saat gagal start.
+  SUP_PID=""
+  for _pf in "$SYSTEM_REPO_DIR/.system-server/pids/projects-00%2Dcontainer.pid" "$SYSTEM_REPO_DIR/.system-server/pids/projects-00-container.pid"; do
+    if [ -f "$_pf" ]; then SUP_PID="$(awk '{print $1}' "$_pf" 2>/dev/null)"; break; fi
+  done
+  if [ -z "$SUP_PID" ] || ! kill -0 "$SUP_PID" 2>/dev/null; then
+    if [ "$(date +%s)" -ge "$SUP_RETRY_AT" ]; then
+      echo "[entrypoint] supervisor 00-container tidak berjalan, mencoba start ulang ..."
+      /app/supervisor.sh --auto-run-projects || true
+      SUP_RETRY_AT=$(( $(date +%s) + 30 ))
     fi
   fi
   sleep 2

@@ -31,6 +31,42 @@ json_escape() { jq -Rsn -r '[inputs] | join("") | @json' | sed 's/^"//; s/"$//';
 send_response() { local s="$1" ct="$2" b="$3"; local l; l="$(LC_ALL=C printf '%s' "$b" | wc -c | tr -d '[:space:]')"; printf 'HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %s\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Access-Token\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\r\n%s' "$s" "$ct" "$l" "$b"; }
 send_json() { send_response "$1" "application/json" "$2"; }
 send_error() { local s="$1" m="$2" r; r="$(jq -cn --arg e "$m" '{error:$e}' 2>/dev/null)"; [ -n "$r" ] || r='{"error":"error"}'; send_json "$s" "$r"; }
+send_redirect() { local loc="$1" sc="${2:-}" extra=""; [ -n "$sc" ] && extra="Set-Cookie: $sc\r\n"; printf 'HTTP/1.1 302 Found\r\nLocation: %s\r\n%bContent-Length: 0\r\n\r\n' "$loc" "$extra"; }
+login_page() { # status pesan-error?
+    local status="${1:-200}" msg="${2:-}" html
+    html="$(cat <<'HTMLEOF'
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>System Server — Login</title>
+<style>
+body{font-family:sans-serif;padding:2rem 1rem;max-width:420px;margin:0 auto}
+input{padding:0.45rem;border:1px solid #ccc;border-radius:4px;width:100%;box-sizing:border-box;font-size:1rem}
+button{padding:0.5rem 1.1rem;margin-top:0.7rem;font-size:1rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:4px}
+.err{color:#b91c1c}
+</style>
+</head>
+<body>
+<h1>System Server</h1>
+LOGIN_ERROR_PLACEHOLDER
+<form method="post" action="/login">
+<label>Password / SERVER_TOKEN<br>
+<input type="password" name="password" required autofocus>
+</label><br>
+<button type="submit">Masuk</button>
+</form>
+</body>
+</html>
+HTMLEOF
+)"
+    if [ -n "$msg" ]; then
+        html="${html//LOGIN_ERROR_PLACEHOLDER/<p class=\"err\">$msg<\/p>}"
+    else
+        html="${html//LOGIN_ERROR_PLACEHOLDER/}"
+    fi
+    send_response "$status" "text/html" "$html"
+}
 
 percent_decode() {
     local s="${1:-}" out="" i c hex ch
@@ -93,12 +129,18 @@ load_token() {
     export SERVER_TOKEN="$TOKEN"
     log "SERVER_TOKEN dibuat otomatis (tersimpan di $TOKEN_FILE)"
 }
+session_token() {
+    # Nilai cookie sesi login dashboard: sha256("system-server-session:v1:"+TOKEN).
+    # Bukan token itu sendiri, dan ikut berganti bila TOKEN berganti.
+    printf 'system-server-session:v1:%s' "$TOKEN" | sha256sum | awk '{print $1}'
+}
 check_auth() {
     [ "$ALLOW_NO_AUTH" = "1" ] && return 0
     [ -n "$TOKEN" ] || return 1
     local a; a="$(strip_bearer "$1")"
     [ -n "$a" ] || return 1
-    ct_equal "$a" "$TOKEN"
+    ct_equal "$a" "$TOKEN" && return 0
+    ct_equal "$a" "$(session_token)"
 }
 
 # --- Runtime auto-install ---------------------------------------------------
@@ -226,13 +268,26 @@ get_query_val() {
 }
 get_header_val() { printf '%s' "$HEADERS" | grep -i "^$1:" | head -1 | sed 's/^[^:]*: *//; s/[[:space:]]*$//' | tr -d '\r'; }
 get_auth_token() {
-    local a xat qt
+    # Urutan kredensial: Authorization Bearer, X-Access-Token, lalu cookie
+    # sesi login (ss_session). Token via query (?token=) sengaja TIDAK didukung:
+    # browser memakai login gate /login, klien API memakai header.
+    local a xat cookie part rest
     a="$(get_header_val 'Authorization')"
     if [[ "$a" =~ ^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+ ]]; then printf '%s' "$(strip_bearer "$a")"; return; fi
     [ -n "$a" ] && { printf '%s' "$a"; return; }
     xat="$(get_header_val 'X-Access-Token')"; [ -n "$xat" ] && { printf '%s' "$xat"; return; }
-    qt="$(get_query_val 'access_token')"; [ -n "$qt" ] && { printf '%s' "$qt"; return; }
-    qt="$(get_query_val 'token')"; [ -n "$qt" ] && printf '%s' "$qt"
+    cookie="$(get_header_val 'Cookie')"
+    rest="$cookie"
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *';'*) part="${rest%%;*}"; rest="${rest#*;}" ;;
+            *) part="$rest"; rest="" ;;
+        esac
+        part="$(printf '%s' "$part" | sed 's/^[[:space:]]*//')"
+        case "$part" in
+            ss_session=*) printf '%s' "${part#ss_session=}"; return ;;
+        esac
+    done
 }
 
 # --- Run command ------------------------------------------------------------
@@ -535,7 +590,7 @@ restart_container_supervisor_if_changed() {
 }
 
 auto_run_projects() {
-    local d project types rc
+    local d project types rc fail=0
     [ -d "$SYSTEM_REPO_DIR" ] || { log "repo belum tersedia; project tidak dijalankan"; return 0; }
     restart_container_supervisor_if_changed
     # Mode utama: system-server hanya menyalakan supervisor 00-container;
@@ -554,6 +609,7 @@ auto_run_projects() {
         project="${d#"$SYSTEM_REPO_DIR"/}"; project="${project%/}"
         if ! resolve_project_command "$d"; then
             log "project dilewati (tidak dapat dijalankan): $project"
+            fail=1
             continue
         fi
         start_project_background "$project" "$d"; rc=$?
@@ -563,8 +619,10 @@ auto_run_projects() {
             log "project sudah berjalan: $project (pid $PROJECT_PID)"
         else
             log "gagal menjalankan project: $project" >&2
+            fail=1
         fi
     done
+    return "$fail"
 }
 
 # --- Main handler -----------------------------------------------------------
@@ -572,10 +630,10 @@ handle() {
     load_token
     if [ "$METHOD" = "OPTIONS" ]; then send_response 204 "text/plain" ""; exit 0; fi
     local at; at="$(get_auth_token)"
-    if [ "$REQ_PATH" != "/healthz" ] && [ "$REQ_PATH" != "/health" ]; then
+    if [ "$REQ_PATH" != "/healthz" ] && [ "$REQ_PATH" != "/health" ] && [ "$REQ_PATH" != "/login" ] && [ "$REQ_PATH" != "/logout" ]; then
         check_auth "$at" || { send_error 401 "token tidak valid / tidak diberikan"; exit 0; }
     fi
-    if [ "$METHOD" = "POST" ] && [ "$REQ_PATH" != "/files/upload" ] && [ -n "$BODY" ]; then
+    if [ "$METHOD" = "POST" ] && [ "$REQ_PATH" != "/files/upload" ] && [ "$REQ_PATH" != "/login" ] && [ -n "$BODY" ]; then
         printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1 || { send_error 400 "body harus JSON object yang valid"; exit 0; }
     fi
 
@@ -584,8 +642,18 @@ handle() {
         GET)
             case "$REQ_PATH" in
                 /healthz|/health) send_json 200 '{"status":"ok","name":"system-server","version":"shell-1.0.0"}';;
+                /login) login_page 200 ;;
+                /logout) send_redirect "/login" "ss_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0" ;;
                 /)
-                    local html
+                    local html hn upst upfmt loadavg meminfo diskws
+                    hn="$(hostname 2>/dev/null || echo '-')"
+                    upst="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)"
+                    upfmt="$((upst / 86400)) hari $(((upst % 86400) / 3600)) jam $(((upst % 3600) / 60)) menit"
+                    loadavg="$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo '-')"
+                    meminfo="$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%.0f MB bebas / %.0f MB total", a/1024, t/1024}' /proc/meminfo 2>/dev/null)"
+                    [ -n "$meminfo" ] || meminfo='-'
+                    diskws="$(df -h "$WORKSPACE_DIR" 2>/dev/null | awk 'NR==2{print $4" bebas dari "$2}')"
+                    [ -n "$diskws" ] || diskws='-'
                     html="$(cat <<'HTMLEOF'
 <!DOCTYPE html>
 <html lang="id">
@@ -610,13 +678,19 @@ button:disabled{opacity:0.6;cursor:not-allowed}
 </head>
 <body>
 <h1>System Server</h1>
-<p class="auth-note">Token: <code>TOKEN_PLACEHOLDER</code></p>
+<p class="auth-note">Kredensial sesi/token: <code>TOKEN_PLACEHOLDER</code> · <a href="/logout">Logout</a></p>
 <table>
 <tr><th>Nama</th><td>system-server</td></tr>
 <tr><th>Versi</th><td>shell-1.0.0</td></tr>
+<tr><th>Hostname</th><td>HOSTNAME_PLACEHOLDER</td></tr>
 <tr><th>Port</th><td>PORT_PLACEHOLDER</td></tr>
 <tr><th>Workspace</th><td>WORKSPACE_PLACEHOLDER</td></tr>
 <tr><th>Toolchain</th><td>TOOLCHAIN_PLACEHOLDER</td></tr>
+<tr><th>Uptime host</th><td>UPTIME_PLACEHOLDER</td></tr>
+<tr><th>Load average</th><td>LOAD_PLACEHOLDER</td></tr>
+<tr><th>Memori</th><td>MEMORY_PLACEHOLDER</td></tr>
+<tr><th>Disk workspace</th><td>DISK_PLACEHOLDER</td></tr>
+<tr><th>Repo</th><td id="repoInfo">memuat…</td></tr>
 </table>
 <button id="syncBtn">Sinkronkan Repo Sekarang</button>
 <div class="run-row">
@@ -648,6 +722,11 @@ document.getElementById("syncBtn").onclick = async () => {
   }
   btn.disabled = false;
 };
+fetch("/repo/status", {headers: {"Authorization": "Bearer " + token}}).then(r => r.json()).then(j => {
+  const el = document.getElementById("repoInfo");
+  if (!el) return;
+  el.textContent = j.exists ? ("head " + (j.head || "-") + " · branch " + (j.branch || "-") + " · " + (j.dirty ? "dirty" : "bersih")) : "belum ter-sync";
+}).catch(() => { const el = document.getElementById("repoInfo"); if (el) el.textContent = "-"; });
 async function postJson(path, body) {
   const r = await fetch(path, {
     method: "POST",
@@ -714,6 +793,11 @@ HTMLEOF
                     html="${html//PORT_PLACEHOLDER/$PORT}"
                     html="${html//WORKSPACE_PLACEHOLDER/$WORKSPACE_DIR}"
                     html="${html//TOOLCHAIN_PLACEHOLDER/$TOOLCHAIN_DIR}"
+                    html="${html//HOSTNAME_PLACEHOLDER/$hn}"
+                    html="${html//UPTIME_PLACEHOLDER/$upfmt}"
+                    html="${html//LOAD_PLACEHOLDER/$loadavg}"
+                    html="${html//MEMORY_PLACEHOLDER/$meminfo}"
+                    html="${html//DISK_PLACEHOLDER/$diskws}"
                     send_response 200 "text/html" "$html";;
                 /info)
                     local rt="{"; local first=1 n
@@ -793,6 +877,15 @@ HTMLEOF
             esac;;
         POST)
             case "$REQ_PATH" in
+                /login)
+                    local pw_raw pw
+                    pw_raw="$(printf '%s' "$BODY" | tr '&' '\n' | sed -n 's/^password=//p' | head -1)"
+                    pw="$(percent_decode "${pw_raw//+/ }")"
+                    if [ "$ALLOW_NO_AUTH" = "1" ] || { [ -n "$TOKEN" ] && ct_equal "$pw" "$TOKEN"; }; then
+                        send_redirect "/" "ss_session=$(session_token); HttpOnly; Path=/; SameSite=Lax; Max-Age=604800"
+                    else
+                        login_page 401 "Password salah."
+                    fi;;
                 /exec)
                     local c w ti
                     c="$(json_get '"command"' "")"; [ -n "$c" ] || c="$(json_get '"cmd"' "")"

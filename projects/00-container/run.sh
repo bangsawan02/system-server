@@ -213,23 +213,26 @@ start_podman() {
 
 # --- 6) Container project: subfolder 00-container (OpenCode tetap native) -----
 RUN_FLAGS=(--network host)
-declare -A PROJECT_ROUTES=() SKIP_LOGGED=()
+declare -A PROJECT_ROUTES=() PROJECT_PORTS=() DESIRED_CONTAINERS=() SKIP_LOGGED=()
 container_running() {
     [ "$("$PODMANW" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]
 }
-build_image_if_missing() { # tag context containerfile
-    local tag="$1" ctx="$2" cf="$3" iso="" now last stamp
-    "$PODMANW" image exists "$tag" 2>/dev/null && return 0
+container_exists() {
+    "$PODMANW" inspect "$1" >/dev/null 2>&1
+}
+build_image_if_missing() { # tag context containerfile [force]
+    local tag="$1" ctx="$2" cf="$3" force="${4:-0}" iso="" now last stamp
+    if [ "$force" != "1" ] && "$PODMANW" image exists "$tag" 2>/dev/null; then return 0; fi
     # Guardrail OOM + anti-spam: build paling sering satu kali per 5 menit
     # per image (stamp terpisah per tag, agar build pertama beberapa
     # container di boot yang sama tidak saling mengunci); build ditolak
-    # bila MemAvailable di bawah ambang.
+    # bila MemAvailable di bawah ambang (tidak menghabiskan jatah throttle).
     stamp="$STATE_DIR/last-build-attempt-$(printf '%s' "$tag" | tr '/:' '--')"
     last="$(cat "$stamp" 2>/dev/null || echo 0)"
     now="$(date +%s)"
     [ $((now - last)) -lt 300 ] && { log "build $tag dilewati (percobaan <5 menit lalu)"; return 1; }
-    printf '%s' "$now" > "$stamp" 2>/dev/null || true
     if ! mem_ok; then log "build $tag DITOLAK: MemAvailable $(mem_available_mb) MB < $MIN_MEM_MB MB"; return 1; fi
+    printf '%s' "$now" > "$stamp" 2>/dev/null || true
     [ -f "$STATE_DIR/cgroups-disabled" ] && iso="--isolation chroot"
     log "build image $tag dari $ctx"
     # shellcheck disable=SC2086 -- $iso sengaja dipecah kata
@@ -238,12 +241,13 @@ build_image_if_missing() { # tag context containerfile
     log "image $tag siap"
 }
 
-read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_ENABLE
-    META_PORT=""; META_ROUTE=0; META_ROUTE_PATH=""; META_ENABLE=1
+read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_ENABLE/META_NEED_TOKEN
+    META_PORT=""; META_ROUTE=0; META_ROUTE_PATH=""; META_ENABLE=1; META_NEED_TOKEN=0
     [ -f "$1/project.env" ] || return 0
-    local _k _v
-    while IFS='=' read -r _k _v; do
-        _v="${_v%$'\r'}"
+    local _k="" _v=""
+    while IFS='=' read -r _k _v || [ -n "${_k:-}" ]; do
+        _k="$(printf '%s' "${_k:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        _v="$(printf '%s' "${_v:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
         case "$_k" in
             PORT) case "$_v" in ''|*[!0-9]*) ;; *) META_PORT="$_v";; esac;;
             ROUTE) [ "$_v" = "1" ] && META_ROUTE=1;;
@@ -252,12 +256,33 @@ read_project_meta() { # dir; mengisi META_PORT/META_ROUTE/META_ROUTE_PATH/META_E
                     /*) case "$_v" in *'"'*|*" "*|*'\'*) ;; *) META_ROUTE_PATH="$_v";; esac;;
                 esac;;
             ENABLE) [ "$_v" = "0" ] && META_ENABLE=0;;
+            NEED_TOKEN) [ "$_v" = "1" ] && META_NEED_TOKEN=1;;
         esac
+        _k=""; _v=""
     done < "$1/project.env"
 }
 
+project_context_hash() { # dir name; hash file konteks build (tanpa binary besar/.git/opencode)
+    local dir="$1" name="$2"
+    find "$dir" -type f \
+        -not -path '*/.git/*' -not -path '*/opencode/*' -not -path '*/__pycache__/*' \
+        -not -name '*.log' -not -name "$name" -size -10M -print0 2>/dev/null \
+    | LC_ALL=C sort -z \
+    | while IFS= read -r -d '' _f; do
+          printf '%s=' "${_f#$dir/}"
+          sha256sum "$_f" 2>/dev/null
+      done | sha256sum | awk '{print $1}'
+}
+
+is_reserved_route() { # path; 0 bila path terlarang untuk route project
+    case "$1" in
+        /oc|/oc/*|/api|/api/*|/repo|/repo/*|/files|/files/*|/exec|/run|/info|/tools|/health|/healthz|/login|/logout) return 0;;
+    esac
+    return 1
+}
+
 ensure_one_project_container() { # dir project
-    local dir="$1" name cname img port upper portenv envport tokenenv tokenval route_path
+    local dir="$1" name cname img port upper portenv envport tokenenv tokenval tokenhash route_path specfile spec stored ctxhash extras running
     name="$(basename "$dir")"
     case "$name" in
         ''|*[!a-z0-9_-]*) log "nama project tidak valid, dilewati: $name"; return 0;;
@@ -266,7 +291,7 @@ ensure_one_project_container() { # dir project
     [ "$META_ENABLE" = "1" ] || return 0
     if [ "$name" = "pingy" ] && [ "$ENABLE_PINGY" != "1" ]; then return 0; fi
     upper="$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')"
-    portenv="${upper}_PORT"; envport="${!portenv:-}"
+    port="${upper}_PORT"; envport="${!port:-}"
     case "$envport" in ''|*[!0-9]*) envport="";; esac
     if [ -z "$envport" ] && [ "$name" = "front-proxy" ]; then
         # Port publish platform (PORT) didahulukan di atas project.env.
@@ -278,16 +303,67 @@ ensure_one_project_container() { # dir project
             gateway) port=5055;;
             xray) port=443;;
             pingy) port=5056;;
+            front-proxy) port=8000;;
             *) log "project $name tidak punya PORT (env ${upper}_PORT / project.env PORT), dilewati"; return 0;;
         esac
     fi
-    if [ "$META_ROUTE" = "1" ]; then
-        route_path="${META_ROUTE_PATH:-/$name}"
-        PROJECT_ROUTES["$route_path"]="$port"
+    DESIRED_CONTAINERS["$name"]=1
+    if [ -n "${PROJECT_PORTS[$port]:-}" ] && [ "${PROJECT_PORTS[$port]}" != "$name" ]; then
+        log "peringatan: port $port sudah dipakai project ${PROJECT_PORTS[$port]} — route $name tidak didaftarkan"
+    else
+        PROJECT_PORTS["$port"]="$name"
+        if [ "$META_ROUTE" = "1" ]; then
+            route_path="${META_ROUTE_PATH:-/$name}"
+            while [ "${#route_path}" -gt 1 ] && [ "${route_path: -1}" = "/" ]; do route_path="${route_path%/}"; done
+            if is_reserved_route "$route_path"; then
+                log "peringatan: route $route_path adalah path terlarang (system/gateway), tidak didaftarkan"
+            else
+                if [ -n "${PROJECT_ROUTES[$route_path]:-}" ] && [ "${PROJECT_ROUTES[$route_path]}" != "$port" ]; then
+                    log "peringatan: route $route_path bentrok, menimpa port ${PROJECT_ROUTES[$route_path]} -> $port"
+                fi
+                PROJECT_ROUTES["$route_path"]="$port"
+            fi
+        fi
     fi
     cname="ss-${name}"; img="localhost/ss-${name}:latest"
     [ -x "$PODMANW" ] || return 0
-    container_running "$cname" && return 0
+    # Token hanya untuk project yang memang butuh (pingy bawaan, atau NEED_TOKEN=1):
+    # jangan sebar SERVER_TOKEN ke semua container project.
+    tokenenv="${upper}_TOKEN"; tokenval=""
+    if [ "$name" = "pingy" ] || [ "$META_NEED_TOKEN" = "1" ]; then
+        tokenval="${!tokenenv:-${SERVER_TOKEN:-}}"
+    fi
+    local -a runargs=("${RUN_FLAGS[@]}" -e "PORT=$port" -e "${upper}_PORT=$port")
+    if [ "$name" = "pingy" ] || [ "$META_NEED_TOKEN" = "1" ]; then
+        runargs+=(-e "${tokenenv}=${tokenval}")
+    fi
+    extras=""
+    case "$name" in
+        gateway) extras="OPENCODE_UPSTREAM=http://127.0.0.1:4096"; runargs+=(-e OPENCODE_UPSTREAM=http://127.0.0.1:4096);;
+        xray)
+            mkdir -p /data/xray /data/toolchains/xray 2>/dev/null || true
+            extras="XRAY_DATA_DIR=/data/xray TOOLCHAIN_DIR=/data/toolchains"
+            runargs+=(-e XRAY_DATA_DIR=/data/xray -e TOOLCHAIN_DIR=/data/toolchains \
+                      -v /data/xray:/data/xray -v /data/toolchains/xray:/data/toolchains/xray);;
+        front-proxy)
+            extras="FRONT_PORT=$port GATEWAY_PORT=${GATEWAY_PORT:-5055} SYSTEM_PORT=${SYSTEM_PORT:-8001} ROUTES_FILE=$STATE_DIR/routes/routes.json"
+            runargs+=(-e FRONT_PORT="$port" -e GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
+                      -e SYSTEM_PORT="${SYSTEM_PORT:-8001}" -e ROUTES_FILE="$STATE_DIR/routes/routes.json" \
+                      -v "$STATE_DIR/routes:$STATE_DIR/routes:ro");;
+    esac
+    tokenhash=""; [ -n "$tokenval" ] && tokenhash="$(printf '%s' "$tokenval" | sha256sum | awk '{print $1}')"
+    ctxhash="$(project_context_hash "$dir" "$name")"
+    spec="$(printf '%s|%s|%s|%s|%s' "$name" "$port" "$tokenhash" "$ctxhash" "$extras" | sha256sum | awk '{print $1}')"
+    specfile="$STATE_DIR/project-${name}.spec"
+    stored=""; [ -f "$specfile" ] && stored="$(cat "$specfile" 2>/dev/null)"
+    running=0; container_running "$cname" && running=1
+    if [ "$running" = "1" ] && [ "$stored" = "$spec" ]; then return 0; fi
+    if [ "$running" = "1" ] && [ -n "$stored" ] && [ "$stored" != "$spec" ]; then
+        log "spec $name berubah — recreate container"
+    fi
+    if container_exists "$cname"; then
+        "$PODMANW" rm -f "$cname" >/dev/null 2>&1 || true
+    fi
     if port_listening "$port"; then
         if [ "${SKIP_LOGGED[$name]:-0}" != "1" ]; then
             log "container $name dilewati: port $port sudah dipakai proses native (transisi)"
@@ -297,30 +373,19 @@ ensure_one_project_container() { # dir project
     fi
     SKIP_LOGGED["$name"]=0
     [ -f "$dir/Containerfile" ] || { log "Containerfile $name tidak ada di $dir"; return 1; }
-    build_image_if_missing "$img" "$dir" "$dir/Containerfile" || return 1
-    local -a runargs=("${RUN_FLAGS[@]}" -e "PORT=$port" -e "${upper}_PORT=$port")
-    tokenenv="${upper}_TOKEN"; tokenval="${!tokenenv:-${SERVER_TOKEN:-}}"
-    runargs+=(-e "${tokenenv}=${tokenval}")
-    case "$name" in
-        gateway) runargs+=(-e OPENCODE_UPSTREAM=http://127.0.0.1:4096);;
-        xray)
-            mkdir -p /data/xray /data/toolchains/xray 2>/dev/null || true
-            runargs+=(-e XRAY_DATA_DIR=/data/xray -e TOOLCHAIN_DIR=/data/toolchains \
-                      -v /data/xray:/data/xray -v /data/toolchains/xray:/data/toolchains/xray);;
-        front-proxy)
-            runargs+=(-e FRONT_PORT="$port" -e GATEWAY_PORT="${GATEWAY_PORT:-5055}" \
-                      -e SYSTEM_PORT="${SYSTEM_PORT:-8001}" -e ROUTES_FILE="$STATE_DIR/routes.json" \
-                      -v "$STATE_DIR:$STATE_DIR:ro");;
-    esac
+    local force=0; [ "$stored" != "$spec" ] && force=1
+    build_image_if_missing "$img" "$dir" "$dir/Containerfile" "$force" || return 1
     log "menjalankan container $name (port $port)"
     "$PODMANW" run -d --name "$cname" "${runargs[@]}" \
         "$img" >>"$STATE_DIR/container.log" 2>&1 \
         || { log "gagal menjalankan $cname, lihat $STATE_DIR/container.log"; return 1; }
+    printf '%s\n' "$spec" > "$specfile" 2>/dev/null || true
     log "container $cname berjalan"
 }
 
 write_routes_file() { # routes.json dibaca front-proxy; ditulis hanya bila berubah
-    local file="$STATE_DIR/routes.json" tmp="$STATE_DIR/.routes.json.tmp" json="{" first=1 rp
+    local file="$STATE_DIR/routes/routes.json" tmp="$STATE_DIR/routes/.routes.json.tmp" json="{" first=1 rp
+    mkdir -p "$STATE_DIR/routes" 2>/dev/null || true
     for rp in "${!PROJECT_ROUTES[@]}"; do
         [ "$first" = "1" ] || json+=","
         first=0
@@ -334,26 +399,45 @@ write_routes_file() { # routes.json dibaca front-proxy; ditulis hanya bila berub
 
 ensure_project_containers() {
     [ "$ENABLE_PROJECT_CONTAINERS" = "1" ] || return 0
-    PROJECT_ROUTES=()
-    local d
+    PROJECT_ROUTES=(); PROJECT_PORTS=(); DESIRED_CONTAINERS=()
+    local d existing proj
     for d in "$REPO_DIR/projects/00-container"/*/; do
         [ -d "$d" ] || continue
         [ -f "$d/Containerfile" ] || continue
         ensure_one_project_container "${d%/}" || true
     done
+    # Rekonsiliasi: container ss-* yang projectnya sudah tidak diinginkan
+    # (dihapus dari repo, ENABLE=0, atau toggle dimatikan) dihentikan+di rm,
+    # agar tidak yatim tetap bind port.
+    if [ -x "$PODMANW" ]; then
+        while IFS= read -r existing; do
+            case "$existing" in ss-*) ;; *) continue;; esac
+            proj="${existing#ss-}"
+            if [ -z "${DESIRED_CONTAINERS[$proj]:-}" ]; then
+                log "menghapus container yatim $existing (project sudah tidak diinginkan)"
+                "$PODMANW" rm -f "$existing" >/dev/null 2>&1 || true
+                rm -f "$STATE_DIR/project-${proj}.spec" 2>/dev/null || true
+            fi
+        done < <("$PODMANW" ps -a --format '{{.Names}}' 2>/dev/null)
+    fi
     write_routes_file
 }
 
 stop_children() {
     if [ -x "$PODMANW" ]; then
-        local _d _n
+        local _d _n _c
         for _d in "$REPO_DIR/projects/00-container"/*/; do
             [ -d "$_d" ] || continue
             _n="$(basename "$_d")"
             case "$_n" in ''|*[!a-z0-9_-]*) continue;; esac
             "$PODMANW" rm -f "ss-${_n}" >/dev/null 2>&1 || true
         done
-        "$PODMANW" rm -f ss-gateway ss-xray ss-pingy >/dev/null 2>&1 || true
+        # Sapu bersih semua container ss-* yang tersisa (termasuk project
+        # yang foldernya sudah dihapus), lalu nama legacy sebagai jaring.
+        "$PODMANW" ps -a --format '{{.Names}}' 2>/dev/null | while IFS= read -r _c; do
+            case "$_c" in ss-*) "$PODMANW" rm -f "$_c" >/dev/null 2>&1 || true;; esac
+        done
+        "$PODMANW" rm -f ss-gateway ss-xray ss-pingy ss-front-proxy >/dev/null 2>&1 || true
     fi
     [ -n "$DOCKER_PID" ] && kill "$DOCKER_PID" 2>/dev/null || true
     [ -n "$PODMAN_PID" ] && kill "$PODMAN_PID" 2>/dev/null || true

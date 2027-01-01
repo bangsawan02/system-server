@@ -8,9 +8,11 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const { URL } = require('url');
 
 const VERSION = '1.0.0';
+const STARTED_AT = new Date().toISOString();
 const UA = `PingyLite/${VERSION} (+nocloud/single-file)`;
 const SERVICE = {21:'FTP',22:'SSH',23:'Telnet',25:'SMTP',53:'DNS',80:'HTTP',110:'POP3',143:'IMAP',443:'HTTPS',465:'SMTPS',587:'SMTP submission',993:'IMAPS',995:'POP3S',1723:'PPTP',3306:'MySQL',3389:'RDP',5432:'PostgreSQL',6379:'Redis',8000:'HTTP alt',8080:'HTTP proxy/alt',8443:'HTTPS alt',9000:'',10000:'',27017:'MongoDB'};
 const COMMON_PORTS = [21,22,23,25,53,80,110,143,443,465,587,993,995,3306,3389,5432,6379,8000,8080,8443];
@@ -304,7 +306,7 @@ async function checkTarget(input, opts = {}) {
   const statusLabel = httpRes && !httpRes.error ? `${httpRes.status} RESPONDED`
                     : up ? `OPEN ${t.port}` : (tcp.portStatus || 'DOWN').toUpperCase();
   return {tool:'pingy-lite', version:VERSION, target:input, parsed:t, checkedAt:new Date().toISOString(),
-    checker:{hostname:os.hostname(), platform:process.platform, node:process.version},
+    checker:{hostname:os.hostname(), platform:process.platform, arch:os.arch(), node:process.version, pid:process.pid, uptimeSec:Math.round(process.uptime()), memoryMB:Math.round(process.memoryUsage().rss/1048576)},
     dns:dnsRes, authoritative:auth, tcp, http:httpRes ? {...httpRes, tls:undefined} : null, tls, domain,
     myIp: o.doMyIp ? myIp : undefined,
     summary:{up, statusLabel, totalMs:msRound(now()-started)}};
@@ -424,17 +426,18 @@ code,.mono{font-family:ui-monospace,monospace;font-size:12px;word-break:break-al
 .badge{display:inline-block;padding:2px 9px;border-radius:99px;background:#e0e7ff;font-size:12px}
 pre{white-space:pre-wrap;font-size:12px}
 </style></head><body>
-<header><h1>Pingy Lite</h1><p>Cek website dari lokasi server ini: DNS &middot; TCP ping &middot; HTTP timing &middot; SSL &middot; domain. <span id="who"></span></p></header>
+<header><h1>Pingy Lite</h1><p>Cek website dari lokasi server ini: DNS &middot; TCP ping &middot; HTTP timing &middot; SSL &middot; domain. <span id="who"></span> <form method="post" action="./logout" style="display:inline;background:none;box-shadow:none;padding:0;margin-left:8px"><button type="submit" style="background:#1d4ed8;padding:4px 10px;font-size:12px">Logout</button></form></p></header>
 <main>
 <form id="f"><input type="text" id="t" placeholder="example.com, https://example.com, host:22" value="example.com" required>
 <button type="submit" id="b">Check now</button></form>
+<div class="card"><h2>Sistem</h2><div id="sysinfo" style="white-space:pre-line;font-size:13px">memuat…</div></div>
 <div id="out"><p style="color:#64748b">Masukkan target lalu tekan Check now. Contoh port TCP mentah: <code>1.1.1.1:443</code></p></div>
 </main><script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const row=(k,v)=>'<tr><td style="width:170px;color:#64748b">'+esc(k)+'</td><td>'+v+'</td></tr>';
 async function run(e){e.preventDefault();const out=document.getElementById('out'),btn=document.getElementById('b');
 btn.disabled=true;out.innerHTML='<p>Checking…</p>';
-try{const _tok=new URLSearchParams(location.search).get('token')||'';const _base=location.pathname.replace(/\/?$/,'/');const r=await (await fetch(_base+'api/check?target='+encodeURIComponent(document.getElementById('t').value),_tok?{headers:{'x-pingy-token':_tok}}:undefined)).json();
+try{const _base=(location.pathname.endsWith('/')?location.pathname:location.pathname+'/');const r=await (await fetch(_base+'api/check?target='+encodeURIComponent(document.getElementById('t').value))).json();
 if(r.error)throw new Error(r.error);
 let h='<div class="card"><h2>'+(r.summary.up?'<span class="ok">● UP</span>':'<span class="fail">● DOWN</span>')+' '+esc(r.summary.statusLabel)+' <span class="badge">'+esc(r.target)+'</span></h2><table>';
 h+=row('Total',r.summary.totalMs+' ms')+row('Diperiksa dari',esc(r.checker.hostname)+' · '+esc(r.checkedAt))+row('Exit IP server',esc(r.myIp||'-'))+'</table></div>';
@@ -454,8 +457,49 @@ h+='<div class="card"><h2>JSON</h2><pre>'+esc(JSON.stringify(r,null,2)).slice(0,
 out.innerHTML=h;}catch(err){out.innerHTML='<div class="card"><span class="fail">'+esc(err.message)+'</span></div>';}
 btn.disabled=false;}
 document.getElementById('f').addEventListener('submit',run);
-fetch(location.pathname.replace(/\/?$/,'/')+'healthz').then(r=>r.json()).then(j=>{document.getElementById('who').textContent='Checker: '+j.hostname+' · v'+j.version;}).catch(()=>{});
+fetch((location.pathname.endsWith('/')?location.pathname:location.pathname+'/')+'healthz').then(r=>r.json()).then(j=>{document.getElementById('who').textContent='Checker: '+j.hostname+' · v'+j.version;const el=document.getElementById('sysinfo');if(el){const up=j.uptime||0;const fmt=s=>Math.floor(s/86400)+' hari '+Math.floor(s%86400/3600)+' jam '+Math.floor(s%3600/60)+' menit';el.textContent=['Host: '+j.hostname,'Platform: '+j.platform+'/'+j.arch+' · Node '+j.node+' · Pingy Lite v'+j.version,'Uptime proses: '+fmt(up)+' ('+up+' dtk) · PID '+j.pid,'Mulai: '+(j.startedAt||'-'),'Memori: RSS '+(j.memory?j.memory.rssMB:'-')+' MB · heap terpakai '+(j.memory?j.memory.heapUsedMB:'-')+' MB'].join(String.fromCharCode(10));}}).catch(()=>{});
 </script></body></html>`;
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+function sessionValue(tok) {
+  return crypto.createHmac('sha256', tok).update('pingy-lite-session:v1').digest('hex');
+}
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+function loginPage(msg = '') {
+  return `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pingy Lite — Login</title><style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f6f8;color:#17212b}
+main{max-width:420px;margin:12vh auto;padding:0 12px}
+.card{background:#fff;border-radius:10px;padding:22px;box-shadow:0 1px 4px #0002}
+h1{margin:0 0 14px;font-size:20px}label{font-size:13px;color:#64748b}
+input[type=password]{width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font-size:15px;margin-top:6px;box-sizing:border-box}
+button{background:#2563eb;color:#fff;border:0;padding:10px 18px;border-radius:8px;cursor:pointer;font-size:15px;margin-top:12px;width:100%}
+.err{color:#b91c1c;font-size:14px}
+</style></head><body><main><div class="card"><h1>Pingy Lite — Login</h1>
+${msg ? `<p class="err">${esc(msg)}</p>` : ''}
+<form method="post" action="./login"><label>Password / PINGY_TOKEN<input type="password" name="password" required autofocus></label><button type="submit">Masuk</button></form>
+</div></main></body></html>`;
+}
+function readBody(req, limit = 8192) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', c => { data += c; if (data.length > limit) { req.destroy(); reject(new Error('body too large')); } });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
 
 function parseListen(s, defPort = 3000) {
   if (!s) return {host:'127.0.0.1', port:defPort};
@@ -474,14 +518,40 @@ async function serve(opts) {
     const b = typeof body === 'string' ? body : JSON.stringify(body);
     res.writeHead(code, {'content-type': type + '; charset=utf-8', 'cache-control':'no-store'}); res.end(b);
   };
+  const redirect = (res, loc, cookie) => {
+    const h = {location: loc, 'cache-control': 'no-store'};
+    if (cookie) h['set-cookie'] = cookie;
+    res.writeHead(302, h); res.end('');
+  };
+  const sessionCookie = (req, val, maxAge) =>
+    `pingy_session=${val}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${(req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted) ? '; Secure' : ''}`;
+  const authed = (req) => {
+    if (!token) return true;
+    const c = parseCookies(req);
+    if (c.pingy_session && safeEqual(c.pingy_session, sessionValue(token))) return true;
+    return safeEqual(req.headers['x-pingy-token'] || '', token);
+  };
   const server = http.createServer(async (req, res) => {
     try {
       const u = new URL(req.url, 'http://x');
-      if (u.pathname === '/' ) return send(res, 200, PAGE, 'text/html');
-      if (u.pathname === '/healthz') return send(res, 200, {ok:true, version:VERSION, hostname:os.hostname(), uptime:Math.round(process.uptime())});
+      if (u.pathname === '/healthz') return send(res, 200, {ok:true, version:VERSION, hostname:os.hostname(), platform:process.platform, arch:os.arch(), node:process.version, pid:process.pid, uptime:Math.round(process.uptime()), startedAt:STARTED_AT, memory:{rssMB:Math.round(process.memoryUsage().rss/1048576), heapUsedMB:Math.round(process.memoryUsage().heapUsed/1048576), heapTotalMB:Math.round(process.memoryUsage().heapTotal/1048576)}});
+      if (u.pathname === '/login') {
+        if (!token) return redirect(res, './');
+        if (req.method === 'POST') {
+          const pw = new URLSearchParams(await readBody(req)).get('password') || '';
+          if (safeEqual(pw, token)) return redirect(res, './', sessionCookie(req, sessionValue(token), 604800));
+          return send(res, 401, loginPage('Password salah.'), 'text/html');
+        }
+        return send(res, 200, loginPage(), 'text/html');
+      }
+      if (u.pathname === '/logout') return redirect(res, './login', sessionCookie(req, '', 0));
+      if (u.pathname === '/') {
+        if (token && !authed(req)) return redirect(res, './login');
+        return send(res, 200, PAGE, 'text/html');
+      }
       if (!u.pathname.startsWith('/api/')) return send(res, 404, {error:'not found'});
-      if (token && req.headers['x-pingy-token'] !== token && u.searchParams.get('token') !== token)
-        return send(res, 401, {error:'token required (header x-pingy-token)'});
+      if (token && !authed(req))
+        return send(res, 401, {error:'login required — buka /login atau kirim header x-pingy-token'});
       const target = u.searchParams.get('target') || u.searchParams.get('host');
       if (!target) return send(res, 400, {error:'parameter target wajib, contoh /api/check?target=example.com'});
       const count = Math.max(1, Math.min(10, Number(u.searchParams.get('count') || 4) || 4));
@@ -505,7 +575,7 @@ async function serve(opts) {
   server.on('error', e => { console.error('Server error: ' + e.message); process.exit(2); });
   server.listen(port, host, () => {
     console.log(`Pingy Lite ${VERSION} listening on http://${host}:${port}`);
-    console.log(token ? 'Auth token aktif (PINGY_TOKEN).' : 'Tanpa token — JANGAN expose ke publik tanpa reverse-proxy/token. Default bind 127.0.0.1.');
+    console.log(token ? 'Login gate aktif (POST /login, cookie sesi). API juga menerima header x-pingy-token. ?token= tidak didukung.' : 'Tanpa token — JANGAN expose ke publik tanpa reverse-proxy/token. Default bind 127.0.0.1.');
   });
   return server;
 }

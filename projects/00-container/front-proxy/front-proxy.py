@@ -27,7 +27,7 @@ supervisor.sh sendiri; /api/* milik pingy dicek token oleh pingy sendiri
 Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
      GATEWAY_PORT (default 5055), PINGY_PORT (default 5056, fallback
      route /pingy bila ROUTES_FILE belum ada),
-     ROUTES_FILE (default /data/container-runtime/routes.json)
+     ROUTES_FILE (default /data/container-runtime/routes/routes.json)
 """
 
 import gzip
@@ -45,7 +45,7 @@ PORT = int(os.environ.get("FRONT_PORT") or os.environ.get("PORT") or "8000")
 SYSTEM_PORT = int(os.environ.get("SYSTEM_PORT", "8001"))
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "5055"))
 PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
-ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes.json")
+ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes/routes.json")
 
 UPSTREAM_PREFIXES = (
     "/_assets/", "/icons/", "/api/", "/api", "/event", "/global", "/pty",
@@ -75,6 +75,16 @@ _routes_cache = {}
 _routes_mtime = None
 
 
+_RESERVED_EXACT = {"/exec", "/run", "/info", "/tools", "/health", "/healthz", "/login", "/logout"}
+_RESERVED_PREFIXES = ("/oc", "/api", "/repo", "/files")
+
+
+def _is_reserved_route(path):
+    if path in _RESERVED_EXACT:
+        return True
+    return any(path == p or path.startswith(p + "/") for p in _RESERVED_PREFIXES)
+
+
 def _load_routes():
     global _routes_cache, _routes_mtime
     try:
@@ -89,10 +99,16 @@ def _load_routes():
             data = json.load(fh)
         if isinstance(data, dict):
             for route_path, port in data.items():
-                if isinstance(route_path, str) and route_path.startswith("/") and isinstance(port, int):
-                    loaded[route_path] = port
+                if not isinstance(route_path, str) or not isinstance(port, int):
+                    continue
+                normalized = route_path.rstrip("/")
+                if not normalized.startswith("/") or not normalized or _is_reserved_route(normalized):
+                    continue
+                loaded[normalized] = port
     except Exception:
-        loaded = _routes_cache
+        # File korup/sebagian tertulis: pakai cache terakhir, atau fallback
+        # /pingy bila belum pernah berhasil memuat apa pun (bukan 404 semua).
+        loaded = _routes_cache if _routes_cache else {"/pingy": PINGY_PORT}
     _routes_cache = loaded
     _routes_mtime = mtime
     return _routes_cache

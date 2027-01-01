@@ -53,12 +53,12 @@ proxy native sebelumnya.
 | `ss-gateway` | `localhost/ss-gateway` dari `gateway/Containerfile` (`python:3-slim` + `main.py`) | 5055 (host) | — |
 | `ss-xray` | `localhost/ss-xray` dari `xray/Containerfile` (`python:3-slim` + `run.sh`) | 443 (host) | `/data/xray`, `/data/toolchains/xray` |
 | `ss-pingy` | `localhost/ss-pingy` dari `pingy/Containerfile` (`node:22-alpine` + `pingy.js`) | 5056 (host) | — |
-| `ss-front-proxy` | `localhost/ss-front-proxy` dari `front-proxy/Containerfile` (`python:3-slim` + `front-proxy.py`) | 8000/`PORT` (publish) | `/data/container-runtime` (ro, routes.json) |
+| `ss-front-proxy` | `localhost/ss-front-proxy` dari `front-proxy/Containerfile` (`python:3-slim` + `front-proxy.py`) | 8000/`PORT` (publish) | `/data/container-runtime/routes` (ro, routes.json) |
 
 Semuanya `--network host` (+ `--cgroups=disabled` hanya bila terdeteksi
 gVisor), jadi port & alamat yang terlihat dari luar identik dengan
 proses native sebelumnya. Supervisor memeriksa container tiap 5 detik:
-yang belum jalan dinyalakan lagi (image di-build hanya bila belum ada).
+yang belum jalan dinyalakan lagi; container yang spec/kode build-nya berubah di-recreate dan image-nya di-rebuild otomatis.
 Log container: `podmanw logs ss-gateway|ss-xray|ss-pingy|ss-front-proxy` (helper di
 `/data/container-runtime/bin/podmanw`). Berhenti permanen:
 `/repo/stop projects/00-container` menghentikan supervisor **beserta**
@@ -73,11 +73,14 @@ Supervisor mengenali project secara generik: setiap subfolder langsung di
 (`PORT=`), lalu default bawaan untuk gateway/xray/pingy; tanpa port yang
 jelas project dilewati. `project.env` opsional bisa berisi `PORT=`,
 `ROUTE=1` (buka lewat front-proxy di `/<nama>/`, atau `ROUTE_PATH=/lain`),
-dan `ENABLE=0` untuk menonaktifkan satu project. Env yang diteruskan ke
-container: `PORT`, `<NAMA>_PORT`, dan `<NAMA>_TOKEN` (fallback
-`SERVER_TOKEN`). Daftar route HTTP ditulis supervisor ke
-`/data/container-runtime/routes.json` dan dibaca front-proxy apa adanya —
-menambah project tidak perlu mengubah front-proxy maupun `run.sh`.
+`ENABLE=0` untuk menonaktifkan satu project, dan `NEED_TOKEN=1`
+(bila project memang butuh tokennya sendiri). Env yang diteruskan ke
+container: `PORT` dan `<NAMA>_PORT` selalu; `<NAMA>_TOKEN`
+(fallback `SERVER_TOKEN`) **hanya** untuk pingy atau project dengan
+`NEED_TOKEN=1` — token master tidak disebar ke semua container. Daftar
+route HTTP ditulis supervisor ke
+`/data/container-runtime/routes/routes.json` dan dibaca front-proxy apa
+adanya — menambah project tidak perlu mengubah front-proxy maupun `run.sh`.
 
 Alurnya setelah image pertama ter-publish: push folder project baru ke
 repo → auto-sync (maks. `AUTO_SYNC_INTERVAL`, atau tombol **Sync +
@@ -85,11 +88,12 @@ Jalankan** di homepage) → supervisor yang sedang jalan menemukannya pada
 pemeriksaan 5 detikannya, build image-nya sekali, lalu menjalankannya.
 Bila `run.sh` supervisor sendiri yang berubah, `supervisor.sh` me-restart
 supervisor otomatis pada auto-run berikutnya (hash file dibandingkan).
-Yang tetap butuh langkah manual: mengubah **kode di dalam** project yang
-containernya sudah jalan mengharuskan image lama dihapus dulu
-(`podmanw rm -f ss-<nama>` + `podmanw rmi localhost/ss-<nama>:latest`)
-agar supervisor me-rebuild; perubahan file image (`/app/...`,
-`entrypoint.sh`, `Dockerfile`) tetap butuh rebuild image system-server.
+Perubahan **kode/config** project yang sudah jalan terdeteksi dari hash
+spec+konteks build: container di-recreate dan image di-rebuild otomatis.
+Project yang dinonaktifkan (`ENABLE=0`, toggle dimatikan) atau dihapus
+dari repo containernya dihentikan+di-`rm` oleh rekonsiliasi supervisor.
+Perubahan file image (`/app/...`, `entrypoint.sh`, `Dockerfile`) tetap
+butuh rebuild image system-server.
 
 ### Transisi: native yang masih jalan tidak diutak-atik
 
