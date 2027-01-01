@@ -80,6 +80,10 @@ mkdir -p "$STATE_DIR/bin" "$STATE_DIR/run" "$BUNDLE_DIR" 2>/dev/null || true
 # Satu instance supervisor saja (lock dipegang leader sampai mati).
 exec 9>"$STATE_DIR/run/supervisor.lock"
 if ! flock -n 9; then log "instance lain sudah berjalan (lock), keluar"; exit 0; fi
+# fd lock tidak boleh diwarisi anak berumur panjang (podman service -> conmon,
+# dockerd): kalau diwarisi, lock tetap dipegang setelah supervisor mati dan
+# instance baru tidak pernah bisa start (harus restart container). Karena itu
+# setiap spawn layanan di bawah memakai redirection 9>&-.
 
 # Catat hash script yang sedang jalan. supervisor.sh membandingkannya dengan
 # file di repo hasil sync dan me-restart supervisor ini bila berubah, agar
@@ -195,11 +199,11 @@ start_dockerd() {
                 mount -t cgroup -o $c none /sys/fs/cgroup/$c 2>/dev/null || true
             done
             exec dockerd --storage-driver=vfs --data-root="$DOCKER_DATA" --exec-root=/run/docker-exec --host="unix://$DOCKER_SOCK" --bridge=none --iptables=false --ip-forward=false --ip-masq=false
-        ' >>"$STATE_DIR/dockerd.log" 2>&1 &
+        ' >>"$STATE_DIR/dockerd.log" 2>&1 9>&- &
         DOCKER_PID=$!
     else
         log "menyalakan dockerd normal (data-root $DOCKER_DATA)"
-        dockerd --data-root="$DOCKER_DATA" --host="unix://$DOCKER_SOCK" >>"$STATE_DIR/dockerd.log" 2>&1 &
+        dockerd --data-root="$DOCKER_DATA" --host="unix://$DOCKER_SOCK" >>"$STATE_DIR/dockerd.log" 2>&1 9>&- &
         DOCKER_PID=$!
     fi
     if wait_socket "$DOCKER_SOCK" 30 "$DOCKER_PID"; then
@@ -218,7 +222,7 @@ start_podman() {
     log "menyalakan podman service (storage $PODMAN_STORAGE_DRIVER, root $PODMAN_ROOT_DIR)"
     podman --root "$PODMAN_ROOT_DIR" --runroot "$PODMAN_RUNROOT" \
         --storage-driver "$PODMAN_STORAGE_DRIVER" \
-        system service --time=0 "unix://$PODMAN_SOCK" >>"$STATE_DIR/podman-service.log" 2>&1 &
+        system service --time=0 "unix://$PODMAN_SOCK" >>"$STATE_DIR/podman-service.log" 2>&1 9>&- &
     PODMAN_PID=$!
     if wait_socket "$PODMAN_SOCK" 20 "$PODMAN_PID"; then
         log "podman service siap di $PODMAN_SOCK (pid $PODMAN_PID)"
