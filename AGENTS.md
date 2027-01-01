@@ -5,6 +5,15 @@ Arsitektur native **Ubuntu Jammy** (tanpa Podman, tanpa build/import container i
 `supervisor.sh` (HTTP API di `SYSTEM_PORT=8001`) →
 `projects/node-project/run.sh` → `node manager.js start` (process manager native npm/Node.js).
 
+## Prinsip: usahakan agar tak butuh restart container
+
+Perubahan apa pun sebisa mungkin cukup berlaku dengan **restart node proyeknya saja**, bukan restart/recreate container:
+
+- Ubah kode/config di `projects/node-project/<proyek>/` lalu biarkan hash per-proyek `manager.js` yang me-restart proyek itu saja, atau eksplisit `npm run restart -- <nama>` (lihat "Kelola proyek lewat npm" di bawah). OpenCode dan proyek lain harus tetap hidup — verifikasi PID lain tidak berubah sesudahnya.
+- **Push dulu, baru restart node**: commit & push ke GitHub sebelum menerapkan restart live, supaya repo adalah sumber kebenaran dan auto-sync tidak menimpa perubahan lokal yang belum ter-push.
+- Konfigurasi yang bisa berubah-ubah di runtime (host publik, port, dll.) simpan di data dir persisten (`/data/...`, mis. `settings.json`) dan bisa diubah lewat API/UI proyeknya — **jangan hanya mengandalkan env di `docker-compose.yml`**, karena env compose baru terbaca setelah container dibuat ulang. Contoh: host publik pingy lewat `PUT /api/settings`, bukan wajib `TUNNEL_PUBLIC_HOST` di compose.
+- Hindari mengubah `Dockerfile`/`entrypoint.sh`/network mode/port publish compose bila efek yang sama bisa dicapai dari kode proyek. Bila memang tidak terhindarkan, nyatakan eksplisit di jawaban/commit bahwa perubahan itu butuh restart/recreate container dan alasannya.
+
 ## Build & jalankan (lokal)
 
 ```bash
