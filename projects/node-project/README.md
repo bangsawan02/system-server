@@ -69,3 +69,10 @@ npm stop                       # hentikan manager dan semua proses anak
    - `main.js` / `app.js` / `index.js` / `server.js`
 4. Push ke GitHub (auto-sync akan otomatis mendeteksi) **atau** jalankan `npm run reload` / `npm run restart -- <nama-proyek>`.
    Setiap proyek punya hash spesifikasi sendiri, jadi menambah/mengubah satu proyek **tidak** mem-build image dan **tidak** merestart proyek lain.
+
+## Buat proyek baru cepat
+```bash
+npm run new -- nama-proyek
+# atau dengan opsi:
+npm run new -- nama-proyek --port 5065 --route /custom --need-token
+```

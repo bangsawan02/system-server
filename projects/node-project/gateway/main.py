@@ -379,7 +379,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
         req_path = urlsplit(self.path).path or "/"
-        want_oc_html_fix = self.command == "GET" and (req_path == "/oc" or req_path.startswith("/oc/"))
+        is_subdomain = (self.headers.get("X-OpenCode-Subdomain") or "").strip() == "1"
+        want_oc_html_fix = (not is_subdomain) and self.command == "GET" and (req_path == "/oc" or req_path.startswith("/oc/"))
         headers = [
             (k, v) for k, v in self.headers.items()
             if k.lower() not in REQ_DROP and not (want_oc_html_fix and k.lower() == "accept-encoding")

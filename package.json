@@ -12,6 +12,7 @@
     "reload": "npm --prefix projects/node-project run reload",
     "stop": "npm --prefix projects/node-project run stop",
     "status": "npm --prefix projects/node-project run status",
-    "logs": "npm --prefix projects/node-project run logs --"
+    "logs": "npm --prefix projects/node-project run logs --",
+    "new": "npm --prefix projects/node-project run new --"
   }
 }

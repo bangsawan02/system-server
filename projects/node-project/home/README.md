@@ -18,3 +18,10 @@ Jika kamu mengganti `public/index.html` seluruhnya dengan halaman kustom sendiri
 - Mengikuti sesi login `ss_session` dari `/login` (`supervisor.sh`), atau header `Authorization: Bearer <SERVER_TOKEN>` / `X-Access-Token`, atau `ALLOW_NO_AUTH=1`.
 - Endpoint health: `GET /healthz` (tanpa auth).
 - Endpoint status JSON internal: `GET /__home/status` (butuh auth).
+
+## Endpoint kontrol panel (`home`)
+Semua endpoint di bawah butuh auth (`ss_session`, Bearer token, atau `ALLOW_NO_AUTH=1`):
+- `GET /__home/status` — snapshot host, `routes.json`, `status.json`, dan daftar log tersedia
+- `GET /__home/logs?project=<nama>&lines=150` — baca tail log proyek (atau `manager`)
+- `POST /__home/reload` — kirim `SIGHUP` ke `manager.js` untuk scan proyek baru
+- `POST /__home/restart` — body `{"project":"<nama>"}` atau `{"project":"projects"}` (menolak `opencode` dengan `403`)

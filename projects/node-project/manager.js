@@ -440,7 +440,14 @@ function buildProjectEnv(name, port, meta) {
     env.SYSTEM_PORT = process.env.SYSTEM_PORT || '8001';
     env.ROUTES_FILE = ROUTES_FILE;
     env.XRAY_PORT = xrayPort;
-    extras = `FRONT_PORT=${port} GATEWAY_PORT=${env.GATEWAY_PORT} SYSTEM_PORT=${env.SYSTEM_PORT} ROUTES_FILE=${ROUTES_FILE} XRAY_PORT=${xrayPort}`;
+    const fpHosts = [
+      ['OPENCODE_HOSTS', process.env.OPENCODE_HOSTS || ''],
+      ['HOME_HOSTS', process.env.HOME_HOSTS || ''],
+      ['PROJECT_HOST_MAP', process.env.PROJECT_HOST_MAP || ''],
+    ].filter(([, v]) => v !== '');
+    for (const [k, v] of fpHosts) env[k] = v;
+    const fpHostsText = fpHosts.map(([k, v]) => `${k}=${v}`).join(' ');
+    extras = `FRONT_PORT=${port} GATEWAY_PORT=${env.GATEWAY_PORT} SYSTEM_PORT=${env.SYSTEM_PORT} ROUTES_FILE=${ROUTES_FILE} XRAY_PORT=${xrayPort}${fpHostsText ? ' ' + fpHostsText : ''}`;
   }
 
   const tokenHash = tokenVal ? sha256String(tokenVal) : '';

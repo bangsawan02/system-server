@@ -6,32 +6,42 @@
 <title>System Server</title>
 <style>
 *{box-sizing:border-box}
-body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:1rem;max-width:760px;margin:0 auto;color:#111827;background:#f8fafc}
-h1{font-size:1.3rem;margin:0 0 .35rem}
-h2{font-size:1.05rem;margin:1.25rem 0 .45rem}
-.card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:1rem;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:1rem;max-width:920px;margin:0 auto;color:#111827;background:#f8fafc}
+h1{font-size:1.35rem;margin:0 0 .35rem}
+h2{font-size:1.05rem;margin:1.35rem 0 .5rem;display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:1.1rem;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .meta{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;font-size:.86rem;color:#64748b;margin-bottom:.9rem}
 table{border-collapse:collapse;width:100%}
-td,th{border:1px solid #e5e7eb;padding:.45rem .55rem;text-align:left;overflow-wrap:anywhere;font-size:.9rem}
-th{background:#f1f5f9;width:36%;font-weight:600}
-button{padding:.58rem 1.1rem;font-size:.95rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:6px}
-button:hover{background:#1d4ed8}
-button:disabled{opacity:.6;cursor:not-allowed}
-.btn-logout{padding:.25rem .7rem;font-size:.82rem;background:#475569}
-.btn-logout:hover{background:#334155}
-#result{margin-top:1rem;padding:.8rem;background:#0f172a;color:#e2e8f0;border-radius:6px;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem;display:none}
-.run-row{margin-top:.85rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
-#projectInput{padding:.5rem .6rem;border:1px solid #cbd5e1;border-radius:6px;min-width:250px;font-size:.95rem;flex:1}
-.hint{font-size:.82rem;color:#64748b;line-height:1.5;margin:.6rem 0}
+td,th{border:1px solid #e5e7eb;padding:.45rem .55rem;text-align:left;overflow-wrap:anywhere;font-size:.88rem;vertical-align:middle}
+th{background:#f1f5f9;font-weight:600}
+.kv th{width:34%}
+button,.btn{padding:.48rem .95rem;font-size:.88rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:6px;display:inline-flex;align-items:center;gap:.3rem}
+button:hover,.btn:hover{background:#1d4ed8}
+button:disabled{opacity:.55;cursor:not-allowed}
+.btn-sm{padding:.26rem .58rem;font-size:.78rem}
+.btn-sec{background:#475569}.btn-sec:hover{background:#334155}
+.btn-warn{background:#b45309}.btn-warn:hover{background:#92400e}
+.btn-row{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+.badge{display:inline-block;padding:.15rem .48rem;border-radius:999px;font-size:.75rem;font-weight:600}
+.b-ok{background:#dcfce7;color:#166534}
+.b-prot{background:#dbeafe;color:#1e40af}
+.b-off{background:#fee2e2;color:#991b1b}
+.b-boot{background:#fef3c7;color:#92400e}
+#result,#logBox{margin-top:.85rem;padding:.8rem;background:#0f172a;color:#e2e8f0;border-radius:6px;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;display:none;max-height:360px;overflow:auto}
+#logPanel{display:none;margin-top:.85rem}
+.log-hdr{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;font-size:.85rem;margin-bottom:.35rem}
+.run-row{margin-top:.75rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+#projectInput{padding:.48rem .6rem;border:1px solid #cbd5e1;border-radius:6px;min-width:240px;font-size:.9rem;flex:1}
+.hint{font-size:.82rem;color:#64748b;line-height:1.5;margin:.55rem 0}
 .table-wrap{overflow-x:auto}
 a{color:#2563eb;text-decoration:none}
 a:hover{text-decoration:underline}
+.err{color:#b91c1c;font-size:.82rem}
 @media (max-width:640px){
-body{padding:.65rem}
+body{padding:.6rem}
 .run-row{flex-direction:column;align-items:stretch}
-.run-row button,#syncBtn{width:100%}
 #projectInput{min-width:0;width:100%}
-td,th{padding:.38rem;font-size:.84rem}
+td,th{padding:.35rem;font-size:.8rem}
 }
 </style>
 </head>
@@ -39,11 +49,11 @@ td,th{padding:.38rem;font-size:.84rem}
 <div class="card">
 <h1>System Server</h1>
 <div class="meta">
-<span>Halaman utama ini berasal dari <code>projects/node-project/home/</code> (bisa diubah tanpa rebuild container).</span>
-<form method="post" action="/logout" style="margin:0"><button class="btn-logout" type="submit">Logout</button></form>
+<span>Halaman utama dari <code>projects/node-project/home/</code> (ubah tanpa rebuild container).</span>
+<form method="post" action="/logout" style="margin:0"><button class="btn-sm btn-sec" type="submit">Logout</button></form>
 </div>
 
-<div class="table-wrap"><table>
+<div class="table-wrap"><table class="kv">
 <tr><th>Hostname</th><td><!--HOSTNAME--></td></tr>
 <tr><th>Workspace</th><td><!--WORKSPACE--></td></tr>
 <tr><th>Toolchain</th><td><!--TOOLCHAIN--></td></tr>
@@ -52,7 +62,35 @@ td,th{padding:.38rem;font-size:.84rem}
 <tr><th>Memori</th><td><!--MEMORY--></td></tr>
 <tr><th>Disk workspace</th><td><!--DISK--></td></tr>
 <tr><th>Repo</th><td id="repoInfo">memuat…</td></tr>
+<tr><th>Manager</th><td id="managerInfo">memuat…</td></tr>
 </table></div>
+
+<h2>
+  <span>Status &amp; Kontrol Proyek</span>
+  <span class="btn-row">
+    <button class="btn-sm btn-sec" id="refreshBtn" type="button">Refresh</button>
+    <button class="btn-sm" id="reloadBtn" type="button">Scan Baru (Reload)</button>
+    <button class="btn-sm btn-warn" id="restartProjectsBtn" type="button">Restart Proyek Kerja</button>
+    <button class="btn-sm btn-sec" id="managerLogBtn" type="button">Log Manager</button>
+  </span>
+</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Proyek</th><th>Status</th><th>PID</th><th>Port</th><th>Route</th><th>Restart</th><th>Aksi</th></tr></thead>
+<tbody id="projectsBody">
+<tr><td colspan="7">memuat status proyek…</td></tr>
+</tbody>
+</table></div>
+
+<div id="logPanel">
+  <div class="log-hdr">
+    <strong id="logTitle">Log</strong>
+    <span class="btn-row">
+      <button class="btn-sm btn-sec" id="logRefreshBtn" type="button">Muat Ulang Log</button>
+      <button class="btn-sm btn-sec" id="logCloseBtn" type="button">Tutup</button>
+    </span>
+  </div>
+  <pre id="logBox" style="display:block;margin-top:0"></pre>
+</div>
 
 <h2>Rute tersedia</h2>
 <div class="table-wrap"><table>
@@ -65,15 +103,16 @@ td,th{padding:.38rem;font-size:.84rem}
 <!--ROUTES_ROWS-->
 </table></div>
 
-<p class="hint">Daftar proyek dibaca langsung dari <code>routes.json</code> oleh process manager <code>projects/node-project</code>. API control plane: <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
-
-<button id="syncBtn">Sinkronkan Repo Sekarang</button>
-<div class="run-row">
-<input id="projectInput" type="text" value="projects/node-project" aria-label="Path project di repo hasil sync">
-<button id="runBtn">Sync + Jalankan</button>
+<h2>Sinkronisasi Repo</h2>
+<div class="btn-row">
+  <button id="syncBtn" type="button">Sinkronkan Repo Sekarang</button>
 </div>
-<p class="hint">Untuk mengubah tampilan halaman <code>/</code> ini, cukup edit <code>projects/node-project/home/public/index.html</code> lalu push ke GitHub — tidak perlu rebuild container.</p>
-<div id="result"></div>
+<div class="run-row">
+  <input id="projectInput" type="text" value="projects/node-project" aria-label="Path project di repo hasil sync">
+  <button id="runBtn" type="button">Sync + Jalankan</button>
+</div>
+<p class="hint">Ubah halaman <code>/</code> di <code>projects/node-project/home/public/index.html</code> lalu push — tanpa rebuild container. Proyek baru juga bisa dibuat via <code>npm run new -- &lt;nama&gt;</code>.</p>
+<pre id="result"></pre>
 </div>
 
 <script>
@@ -84,17 +123,140 @@ const opts = (method, body) => ({
   body: body !== undefined ? JSON.stringify(body) : undefined,
 });
 
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let currentLogProject = null;
+
+function showResult(text) {
+  const res = document.getElementById("result");
+  res.style.display = "block";
+  res.textContent = text;
+}
+
+async function fetchStatus() {
+  const body = document.getElementById("projectsBody");
+  const mgr = document.getElementById("managerInfo");
+  try {
+    const r = await fetch("/__home/status", {credentials: "same-origin"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const data = await r.json();
+    mgr.textContent = data.managerRunning ? ("aktif (pid " + data.managerPid + ")") : "tidak terdeteksi";
+    const rows = [];
+    const oc = (data.protected && data.protected.opencode) || null;
+    if (oc) {
+      rows.push(
+        `<tr>` +
+        `<td><b>opencode</b></td>` +
+        `<td><span class="badge ${oc.running ? "b-prot" : "b-off"}">${oc.running ? "protected(live)" : "protected(off)"}</span></td>` +
+        `<td>${esc(oc.pid || "-")}</td>` +
+        `<td>${esc(oc.port || 4096)}</td>` +
+        `<td><a href="/oc/">/oc/</a></td>` +
+        `<td>-</td>` +
+        `<td><span class="hint" style="margin:0">dilindungi</span></td>` +
+        `</tr>`
+      );
+    }
+    const names = Object.keys(data.projects || {}).sort();
+    for (const name of names) {
+      const p = data.projects[name];
+      const badgeCls = p.running ? (p.external ? "b-boot" : "b-ok") : "b-off";
+      const badgeTxt = p.running ? (p.external ? "running(boot)" : "running") : "stopped";
+      const routeHref = p.route ? (p.route.endsWith("/") ? p.route : p.route + "/") : "";
+      const routeCell = p.route ? `<a href="${esc(routeHref)}">${esc(routeHref)}</a>` : "-";
+      rows.push(
+        `<tr>` +
+        `<td>${esc(name)}${p.lastError ? `<div class="err">${esc(p.lastError)}</div>` : ""}</td>` +
+        `<td><span class="badge ${badgeCls}">${badgeTxt}</span></td>` +
+        `<td>${esc(p.pid || "-")}</td>` +
+        `<td>${esc(p.port || "-")}</td>` +
+        `<td>${routeCell}</td>` +
+        `<td>${esc(p.restarts ?? 0)}</td>` +
+        `<td><span class="btn-row">` +
+          `<button class="btn-sm" type="button" data-restart="${esc(name)}">Restart</button>` +
+          `<button class="btn-sm btn-sec" type="button" data-log="${esc(name)}">Log</button>` +
+        `</span></td>` +
+        `</tr>`
+      );
+    }
+    body.innerHTML = rows.length ? rows.join("") : '<tr><td colspan="7">belum ada data status.json</td></tr>';
+    body.querySelectorAll("[data-restart]").forEach((btn) => {
+      btn.onclick = () => restartTarget(btn.getAttribute("data-restart"));
+    });
+    body.querySelectorAll("[data-log]").forEach((btn) => {
+      btn.onclick = () => openLog(btn.getAttribute("data-log"));
+    });
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="7" class="err">Gagal memuat status: ${esc(e.message)}</td></tr>`;
+    mgr.textContent = "-";
+  }
+}
+
+async function restartTarget(target) {
+  const msg = target === "projects"
+    ? "Restart semua proyek kerja? OpenCode, gateway, dan front-proxy tetap hidup."
+    : `Restart proyek "${target}"? OpenCode tetap hidup.`;
+  if (!confirm(msg)) return;
+  showResult(`Mengirim restart untuk ${target}...`);
+  try {
+    const r = await fetch("/__home/restart", opts("POST", {project: target}));
+    showResult("HTTP " + r.status + "\n" + await r.text());
+    setTimeout(fetchStatus, 1500);
+  } catch (e) {
+    showResult("Gagal: " + e.message);
+  }
+}
+
+async function openLog(project) {
+  currentLogProject = project;
+  const panel = document.getElementById("logPanel");
+  const title = document.getElementById("logTitle");
+  const box = document.getElementById("logBox");
+  panel.style.display = "block";
+  title.textContent = `Log: ${project}`;
+  box.textContent = "memuat log…";
+  try {
+    const r = await fetch(`/__home/logs?project=${encodeURIComponent(project)}&lines=150`, {credentials: "same-origin"});
+    const j = await r.json();
+    if (!r.ok) {
+      box.textContent = "Error: " + (j.error || r.status);
+      return;
+    }
+    box.textContent = j.lines || "(log kosong)";
+    box.scrollTop = box.scrollHeight;
+    title.textContent = `Log: ${project} (${j.totalLines} baris)`;
+  } catch (e) {
+    box.textContent = "Gagal memuat log: " + e.message;
+  }
+}
+
+document.getElementById("refreshBtn").onclick = fetchStatus;
+document.getElementById("reloadBtn").onclick = async () => {
+  showResult("Mengirim reload (scan proyek baru)...");
+  try {
+    const r = await fetch("/__home/reload", opts("POST", {}));
+    showResult("HTTP " + r.status + "\n" + await r.text());
+    setTimeout(fetchStatus, 1500);
+  } catch (e) {
+    showResult("Gagal: " + e.message);
+  }
+};
+document.getElementById("restartProjectsBtn").onclick = () => restartTarget("projects");
+document.getElementById("managerLogBtn").onclick = () => openLog("manager");
+document.getElementById("logRefreshBtn").onclick = () => { if (currentLogProject) openLog(currentLogProject); };
+document.getElementById("logCloseBtn").onclick = () => {
+  document.getElementById("logPanel").style.display = "none";
+  currentLogProject = null;
+};
+
 document.getElementById("syncBtn").onclick = async () => {
   const btn = document.getElementById("syncBtn");
-  const res = document.getElementById("result");
   btn.disabled = true;
-  res.style.display = "block";
-  res.textContent = "Mengirim sinkronisasi...";
+  showResult("Mengirim sinkronisasi...");
   try {
     const r = await fetch("/repo/sync", opts("POST", {}));
-    res.textContent = "HTTP " + r.status + "\n" + await r.text();
+    showResult("HTTP " + r.status + "\n" + await r.text());
+    setTimeout(fetchStatus, 1500);
   } catch (e) {
-    res.textContent = "Gagal: " + e.message;
+    showResult("Gagal: " + e.message);
   }
   btn.disabled = false;
 };
@@ -119,14 +281,12 @@ async function postJson(path, body) {
 document.getElementById("runBtn").onclick = async () => {
   const btn = document.getElementById("runBtn");
   const syncBtn = document.getElementById("syncBtn");
-  const res = document.getElementById("result");
   const project = (document.getElementById("projectInput").value || "").trim() || "projects/node-project";
   const isContainer = project === "projects/node-project";
   if (isContainer && !confirm("Sinkronkan repo lalu reload/restart proyek npm di node-project? OpenCode tetap hidup dan tidak ikut mati.")) return;
   btn.disabled = true; syncBtn.disabled = true;
-  res.style.display = "block";
   const lines = ["1. Sinkronisasi repo..."];
-  const show = () => { res.textContent = lines.join("\n"); };
+  const show = () => showResult(lines.join("\n"));
   show();
   try {
     const s = await postJson("/repo/sync", {});
@@ -154,6 +314,7 @@ document.getElementById("runBtn").onclick = async () => {
     const r = await postJson("/repo/run", {project});
     lines.push("", "Run " + project + ": HTTP " + r.status, r.text);
     show();
+    setTimeout(fetchStatus, 1800);
   } catch (e) {
     lines.push("Gagal: " + e.message);
     show();
@@ -161,6 +322,9 @@ document.getElementById("runBtn").onclick = async () => {
     btn.disabled = false; syncBtn.disabled = false;
   }
 };
+
+fetchStatus();
+setInterval(fetchStatus, 15000);
 </script>
 </body>
 </html>

@@ -12,6 +12,7 @@
     "reload": "node manager.js reload",
     "stop": "node manager.js stop",
     "status": "node manager.js status",
-    "logs": "node manager.js logs"
+    "logs": "node manager.js logs",
+    "new": "node new-project.js"
   }
 }

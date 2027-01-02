@@ -12,12 +12,18 @@ const PORT = Number(process.env.HOME_PORT || process.env.PORT || 5060) || 5060;
 const STATE_DIR = process.env.CONTAINER_STATE_DIR || '/data/container-runtime';
 const ROUTES_FILE = process.env.ROUTES_FILE || path.join(STATE_DIR, 'routes', 'routes.json');
 const STATUS_FILE = path.join(STATE_DIR, 'status.json');
+const RUN_DIR = path.join(STATE_DIR, 'run');
+const LOGS_DIR = path.join(STATE_DIR, 'logs');
+const MANAGER_PID_FILE = path.join(RUN_DIR, 'manager.pid');
 const WORKSPACE_DIR = process.env.WORKSPACE_DIR || '/workspace';
 const TOOLCHAIN_DIR = process.env.TOOLCHAIN_DIR || '/data/toolchains';
 const ALLOW_NO_AUTH = (process.env.ALLOW_NO_AUTH || '0') === '1';
 const TOKEN = process.env.HOME_TOKEN || process.env.SERVER_TOKEN || '';
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const INDEX_FILE = path.join(PUBLIC_DIR, 'index.html');
+const PROJECT_NAME_RE = /^[a-z0-9_-]+$/;
+const PROTECTED_PROJECTS = new Set(['opencode']);
+const MAX_JSON_BODY = 64 * 1024;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -98,6 +104,39 @@ function readJson(filePath, fallback) {
   }
 }
 
+function writeAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmp, content);
+  fs.renameSync(tmp, filePath);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const after = stat.slice(stat.lastIndexOf(') ') + 2);
+    const state = after.split(' ')[0];
+    return state !== 'Z';
+  } catch {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function readManagerPid() {
+  try {
+    const raw = fs.readFileSync(MANAGER_PID_FILE, 'utf8').trim();
+    const pid = Number.parseInt(raw, 10);
+    if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) return pid;
+  } catch {}
+  return 0;
+}
+
 function formatUptime(sec) {
   const total = Math.max(0, Math.floor(sec || 0));
   const d = Math.floor(total / 86400);
@@ -155,9 +194,23 @@ function getRoutesMap() {
   return out;
 }
 
+function getLogsAvailable() {
+  try {
+    return fs
+      .readdirSync(LOGS_DIR)
+      .filter((n) => n.endsWith('.log'))
+      .map((n) => n.slice(0, -4))
+      .filter((n) => PROJECT_NAME_RE.test(n))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
 function getStatusSnapshot() {
   const routes = getRoutesMap();
   const statusData = readJson(STATUS_FILE, null);
+  const managerPid = readManagerPid();
   return {
     name: 'system-server',
     hostname: os.hostname(),
@@ -167,9 +220,12 @@ function getStatusSnapshot() {
     disk: readDiskInfo(),
     workspaceDir: WORKSPACE_DIR,
     toolchainDir: TOOLCHAIN_DIR,
+    managerPid: managerPid || null,
+    managerRunning: managerPid > 0,
     routes,
     protected: (statusData && statusData.protected) || {},
     projects: (statusData && statusData.projects) || {},
+    logsAvailable: getLogsAvailable(),
     updatedAt: (statusData && statusData.updatedAt) || null,
   };
 }
@@ -216,6 +272,60 @@ function sendJson(res, status, obj) {
   send(res, status, 'application/json; charset=utf-8', JSON.stringify(obj));
 }
 
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_JSON_BODY) {
+        reject(new Error('body terlalu besar'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('body harus JSON object'));
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(new Error('JSON tidak valid'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function readLogTail(project, linesCount) {
+  const file = path.resolve(LOGS_DIR, `${project}.log`);
+  const logsRoot = path.resolve(LOGS_DIR);
+  if (!file.startsWith(logsRoot + path.sep)) {
+    return { error: 'nama log tidak valid', status: 400 };
+  }
+  if (!fs.existsSync(file)) {
+    return { error: `log tidak ditemukan untuk ${project}`, status: 404 };
+  }
+  const content = fs.readFileSync(file, 'utf8');
+  const lines = content.split(/\r?\n/);
+  return {
+    status: 200,
+    project,
+    lines: lines.slice(-linesCount).join('\n'),
+    totalLines: lines.length,
+    updatedAt: fs.statSync(file).mtime.toISOString(),
+  };
+}
+
 function serveStatic(reqPath, req, res) {
   let decoded = '';
   try {
@@ -260,7 +370,7 @@ function serveStatic(reqPath, req, res) {
   }
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
   const pth = urlObj.pathname || '/';
   const method = (req.method || 'GET').toUpperCase();
@@ -298,6 +408,77 @@ const server = http.createServer((req, res) => {
 
   if (pth === '/__home/status' && method === 'GET') {
     sendJson(res, 200, getStatusSnapshot());
+    return;
+  }
+
+  if (pth === '/__home/logs' && method === 'GET') {
+    const project = (urlObj.searchParams.get('project') || 'manager').trim();
+    if (!PROJECT_NAME_RE.test(project)) {
+      sendJson(res, 400, { error: 'nama proyek tidak valid' });
+      return;
+    }
+    const rawLines = Number.parseInt(urlObj.searchParams.get('lines') || '120', 10);
+    const linesCount = Math.min(500, Math.max(10, Number.isFinite(rawLines) ? rawLines : 120));
+    const result = readLogTail(project, linesCount);
+    if (result.error) {
+      sendJson(res, result.status, { error: result.error });
+      return;
+    }
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (pth === '/__home/reload' && method === 'POST') {
+    const pid = readManagerPid();
+    if (!pid) {
+      sendJson(res, 503, { error: 'manager.js tidak sedang berjalan' });
+      return;
+    }
+    try {
+      process.kill(pid, 'SIGHUP');
+      sendJson(res, 200, { ok: true, action: 'reload', managerPid: pid });
+    } catch (err) {
+      sendJson(res, 500, { error: `gagal mengirim reload: ${err.message}` });
+    }
+    return;
+  }
+
+  if (pth === '/__home/restart' && method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+      return;
+    }
+    const target = String(body.project || '').trim();
+    if (!target || (target !== 'projects' && !PROJECT_NAME_RE.test(target))) {
+      sendJson(res, 400, { error: 'field project tidak valid (isi nama proyek atau "projects")' });
+      return;
+    }
+    if (PROTECTED_PROJECTS.has(target)) {
+      sendJson(res, 403, { error: `${target} dilindungi — tidak bisa di-restart dari panel` });
+      return;
+    }
+    const pid = readManagerPid();
+    if (!pid) {
+      sendJson(res, 503, { error: 'manager.js tidak sedang berjalan' });
+      return;
+    }
+    const flagName = target === 'projects' ? 'restart-projects.flag' : `restart-${target}.flag`;
+    try {
+      writeAtomic(path.join(STATE_DIR, flagName), `${Date.now()}\n`);
+      process.kill(pid, 'SIGHUP');
+      sendJson(res, 200, {
+        ok: true,
+        action: 'restart',
+        target,
+        managerPid: pid,
+        note: target === 'projects' ? 'proyek kerja di-restart; opencode, gateway, dan front-proxy tetap hidup' : `restart ${target} dikirim`,
+      });
+    } catch (err) {
+      sendJson(res, 500, { error: `gagal mengirim restart: ${err.message}` });
+    }
     return;
   }
 

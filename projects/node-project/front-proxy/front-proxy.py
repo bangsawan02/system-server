@@ -19,6 +19,10 @@ proxy kecil ini duduk di PORT:
   - path system (/info, /files/*, /repo/*, /login, /logout, /healthz, dst.)
                           -> system-server 8001
   - selain itu            -> proyek home (jika routes.json["/"] aktif), else 404
+Subdomain opsional (via header Host/X-Forwarded-Host):
+  OPENCODE_HOSTS=oc.domain.com     -> seluruh host ke OpenCode native di "/"
+  HOME_HOSTS=app.domain.com        -> pastikan host selalu ke home/system
+  PROJECT_HOST_MAP=pingy.domain.com=/pingy,desk.domain.com=/desktop
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
 user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
 browser tanpa token query. Rute system-server tetap dicek token oleh
@@ -48,6 +52,54 @@ PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
 XRAY_PORT = int(os.environ.get("XRAY_PORT", "443"))
 MAX_BODY = int(os.environ.get("FRONT_MAX_BODY_MB", "64")) * 1024 * 1024
 ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes/routes.json")
+
+
+def _parse_host_set(raw):
+    out = set()
+    for part in (raw or "").split(","):
+        h = part.strip().lower().split(":", 1)[0]
+        if h:
+            out.add(h)
+    return out
+
+
+def _parse_project_host_map(raw):
+    out = {}
+    text = (raw or "").strip()
+    if not text:
+        return out
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, str) and v.startswith("/"):
+                        out[k.strip().lower().split(":", 1)[0]] = v.rstrip("/") or "/"
+                return out
+        except Exception:
+            pass
+    for item in text.split(","):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        host = k.strip().lower().split(":", 1)[0]
+        route = v.strip()
+        if host and route.startswith("/"):
+            out[host] = route.rstrip("/") or "/"
+    return out
+
+
+OPENCODE_HOSTS = _parse_host_set(os.environ.get("OPENCODE_HOSTS", ""))
+HOME_HOSTS = _parse_host_set(os.environ.get("HOME_HOSTS", ""))
+PROJECT_HOST_MAP = _parse_project_host_map(os.environ.get("PROJECT_HOST_MAP", ""))
+
+
+def _request_host(headers):
+    raw = headers.get("X-Forwarded-Host") or headers.get("Host") or ""
+    raw = raw.split(",", 1)[0].strip().lower()
+    if raw.startswith("[") and "]" in raw:
+        return raw
+    return raw.split(":", 1)[0]
 
 UPSTREAM_PREFIXES = (
     "/_assets/", "/icons/", "/api/", "/api", "/event", "/global", "/pty",
@@ -298,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = (self.headers.get("Connection") or "").lower()
         return "upgrade" in conn and bool(self.headers.get("Upgrade"))
 
-    def _proxy(self, upstream_port, header_timeout=120):
+    def _proxy(self, upstream_port, header_timeout=120, extra_headers=None):
         if self._is_upgrade():
             self.close_connection = True
             try:
@@ -320,6 +372,10 @@ class Handler(BaseHTTPRequestHandler):
 
         _drop = REQ_DROP | ({"accept-encoding"} if upstream_port == GATEWAY_PORT else set())
         headers = [(k, v) for k, v in self.headers.items() if k.lower() not in _drop]
+        if extra_headers:
+            drop_extra = {k.lower() for k, _ in extra_headers}
+            headers = [(k, v) for k, v in headers if k.lower() not in drop_extra]
+            headers.extend(extra_headers)
         if body or self.command in ("POST", "PUT", "PATCH"):
             headers.append(("Content-Length", str(len(body))))
 
@@ -427,7 +483,32 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self):
         _parsed = urlsplit(self.path)
         _pth = _parsed.path or "/"
-        _root_port = _load_routes().get("/")
+        _routes = _load_routes()
+        _root_port = _routes.get("/")
+        _req_host = _request_host(self.headers)
+        # Subdomain khusus OpenCode (mis. oc.domain.com): semua path diteruskan
+        # langsung ke gateway OpenCode di root "/" tanpa rewrite pathname.
+        if _req_host and _req_host in OPENCODE_HOSTS and _req_host not in HOME_HOSTS:
+            _q = ("?" + _parsed.query) if _parsed.query else ""
+            if _pth == "/healthz":
+                self._proxy(SYSTEM_PORT, header_timeout=None)
+                return
+            if not (_pth == "/oc" or _pth.startswith("/oc/")):
+                _is_up = any(
+                    _pth.startswith(x) if x.endswith("/") else (_pth == x or _pth.startswith(x + "/"))
+                    for x in UPSTREAM_PREFIXES
+                )
+                if not _is_up:
+                    self.path = "/oc" + _pth + _q
+            self._proxy(GATEWAY_PORT, extra_headers=[("X-OpenCode-Subdomain", "1")])
+            return
+        # Subdomain khusus proyek (mis. pingy.domain.com -> /pingy).
+        if _req_host and _req_host in PROJECT_HOST_MAP and _pth != "/healthz":
+            _mapped_route = PROJECT_HOST_MAP[_req_host]
+            _mapped_port = _routes.get(_mapped_route)
+            if _mapped_port:
+                self._proxy(_mapped_port)
+                return
         if _pth == "/dashboard" or _pth == "/dashboard/":
             # Bersihkan cookie oc=1 lama supaya "/" selalu ke halaman utama.
             self.send_response(302)
