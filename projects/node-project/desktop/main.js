@@ -83,6 +83,7 @@ const FF_BACKUP_DIR = process.env.FIREFOX_BACKUP_DIR || '/data/firefox-backup';
 const FF_BACKUP_REPO_DIR = path.join(FF_BACKUP_DIR, 'repo');
 const FF_BACKUP_STATE = path.join(FF_BACKUP_DIR, 'state.json');
 const FF_BACKUP_TMP = path.join(FF_BACKUP_DIR, '.tmp');
+const FF_BACKUP_TOKEN_FILE = path.join(FF_BACKUP_DIR, 'hf-token'); // token Hugging Face (600, TIDAK pernah di-commit)
 const FF_SNAPSHOT_MARKER = 'opencode-backup:'; // harus sama dengan MARKER di opencode-backup/backup.js
 const FF_TAR_EXCLUDES = [
   '*/cache2', '*/Cache', '*/startupCache', '*/shader-cache',
@@ -94,11 +95,13 @@ const FF_TAR_EXCLUDES = [
 ];
 const FF_BACKUP_README = `# Backup profil Firefox ESR
 
-Repo ini berisi snapshot terbaru DB OpenCode (project \`opencode-backup\`)
-DAN profil Firefox ESR dari desktop di rute \`/desktop/\` (project
-\`desktop\`, file \`firefox-profile.tar.gz\` + \`firefox-manifest.json\`),
-ditulis otomatis oleh system-server. Isinya bisa memuat sesi chat DAN
-data browser (riwayat, cookie, login tersimpan) — repo ini PRIVAT.
+Repo ini berisi snapshot terbaru profil Firefox ESR dari desktop di rute
+\`/desktop/\` (project \`desktop\`, file \`firefox-profile.tar.gz\` +
+\`firefox-manifest.json\`), ditulis otomatis oleh system-server. Isinya
+bisa memuat data browser (riwayat, cookie, login tersimpan) — repo ini
+PRIVAT dan tidak untuk dibagikan.
+(Di mode provider GitHub repo ini adalah repo yang sama dengan backup
+DB OpenCode, dengan commit rolling yang sama.)
 
 Restore profil Firefox (sesi desktop/Firefox harus berhenti dulu):
 
@@ -212,8 +215,9 @@ function defaultSettings() {
     autoInstall: true,
     kasmVersion: '1.5.2',
     firefoxBackupEnabled: true,
+    firefoxBackupProvider: 'huggingface', // 'huggingface' (dataset privat) | 'github'
     firefoxBackupIntervalSec: 600,
-    firefoxBackupRepo: '', // kosong = repo yang sama dengan opencode-backup (<owner>/opencode-backup)
+    firefoxBackupRepo: '', // HF: kosong = <userHF>/backup; GitHub: kosong = <owner>/opencode-backup
     firefoxBackupBranch: 'main',
     firefoxBackupRolling: true,
     firefoxBackupAutoCreate: true,
@@ -236,6 +240,7 @@ function envSeedSettings() {
   str('DESKTOP_PUBLIC_PREFIX', 'publicPrefix');
   str('DESKTOP_KASM_VERSION', 'kasmVersion');
   str('FIREFOX_BACKUP_REPO', 'firefoxBackupRepo');
+  str('FIREFOX_BACKUP_PROVIDER', 'firefoxBackupProvider');
   str('FIREFOX_BACKUP_BRANCH', 'firefoxBackupBranch');
   int('FIREFOX_BACKUP_INTERVAL_SEC', 'firefoxBackupIntervalSec');
   if (process.env.FIREFOX_BACKUP_ENABLED === '0') seed.firefoxBackupEnabled = false;
@@ -283,6 +288,11 @@ function sanitizeSettings(input, base) {
   }
   if ('autoInstall' in input) out.autoInstall = input.autoInstall === true;
   if ('firefoxBackupEnabled' in input) out.firefoxBackupEnabled = input.firefoxBackupEnabled === true;
+  if ('firefoxBackupProvider' in input) {
+    const v = String(input.firefoxBackupProvider || '').trim().toLowerCase();
+    if (!['huggingface', 'github'].includes(v)) bad('firefoxBackupProvider harus huggingface atau github');
+    out.firefoxBackupProvider = v;
+  }
   if ('firefoxBackupRolling' in input) out.firefoxBackupRolling = input.firefoxBackupRolling === true;
   if ('firefoxBackupAutoCreate' in input) out.firefoxBackupAutoCreate = input.firefoxBackupAutoCreate === true;
   if ('firefoxBackupIntervalSec' in input) {
@@ -620,13 +630,26 @@ function firefoxVersion() {
   } catch { return null; }
 }
 
-function ffApiRequest(method, apiPath, body) {
-  const token = process.env.GH_TOKEN || '';
+function hfToken() {
+  if (process.env.HF_TOKEN) return process.env.HF_TOKEN.trim();
+  try { return fs.readFileSync(FF_BACKUP_TOKEN_FILE, 'utf8').trim(); } catch { return ''; }
+}
+
+function ffIsHF() {
+  return !settings || settings.firefoxBackupProvider !== 'github';
+}
+
+function backupApiToken() {
+  return ffIsHF() ? hfToken() : (process.env.GH_TOKEN || '');
+}
+
+function ffApiRequest(method, apiPath, body, hostname = 'api.github.com') {
+  const token = backupApiToken();
   return new Promise((resolve, reject) => {
-    if (!token) { reject(new Error('GH_TOKEN kosong')); return; }
+    if (!token) { reject(new Error(ffIsHF() ? 'token Hugging Face kosong (env HF_TOKEN atau file hf-token)' : 'GH_TOKEN kosong')); return; }
     const payload = body ? JSON.stringify(body) : null;
     const req = https.request({
-      hostname: 'api.github.com', path: apiPath, method,
+      hostname, path: apiPath, method,
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
@@ -649,6 +672,23 @@ function ffApiRequest(method, apiPath, body) {
     if (payload) req.write(payload);
     req.end();
   });
+}
+
+// Username Hugging Face dari token. Token fine-grained scoped repo bisa
+// ditolak whoami-v1 (401) padahal sah untuk repo-nya — maka fallback ke
+// env HF_USERNAME / isi repo di settings (mis. "telokuh/backup").
+let _ffHfUser;
+async function ffHfUser() {
+  if (_ffHfUser !== undefined) return _ffHfUser;
+  _ffHfUser = null;
+  if (process.env.HF_USERNAME) _ffHfUser = process.env.HF_USERNAME.trim() || null;
+  if (!_ffHfUser && hfToken()) {
+    try {
+      const r = await ffApiRequest('GET', '/api/whoami-v1', null, 'huggingface.co');
+      if (r.status === 200 && r.json && r.json.name) _ffHfUser = r.json.name;
+    } catch {}
+  }
+  return _ffHfUser;
 }
 
 let _ffApiLogin;
@@ -684,7 +724,30 @@ function ffDerivedOwner() {
 // Default (repo kosong di settings): repo yang sama dengan backup DB
 // OpenCode, yaitu <owner>/opencode-backup.
 async function resolveFFBackupTarget() {
-  const raw = String(settings.firefoxBackupRepo || '').trim();
+  const raw = String(settings.firefoxBackupRepo || '').trim().replace(/\.git$/, '');
+
+  if (ffIsHF()) {
+    // Default: dataset repo privat "backup" milik user token HF
+    // (<userHF>/backup); isi repo eksplisit selalu didahulukan.
+    if (/^file:\/\//.test(raw)) {
+      return { cloneUrl: raw, slug: null, display: raw };
+    }
+    let slug = null;
+    const urlMatch = raw.match(/huggingface\.co\/(?:datasets\/)?([^/]+\/[^/]+?)(?:\.git)?$/);
+    if (urlMatch) slug = urlMatch[1];
+    else if (raw.includes('/')) slug = raw.replace(/^hf:/, '');
+    else {
+      const owner = await ffHfUser();
+      const name = raw || 'backup';
+      if (!owner) {
+        throw new Error('username Hugging Face tidak diketahui (whoami ditolak token scoped) — isi firefoxBackupRepo dengan "<user>/backup" atau env HF_USERNAME');
+      }
+      slug = `${owner}/${name}`;
+    }
+    return { cloneUrl: `https://huggingface.co/datasets/${slug}.git`, slug, display: slug };
+  }
+
+  // Provider GitHub: sama seperti semula (repo opencode-backup).
   const fallbackSlug = async () => {
     const owner = ffDerivedOwner() || await ffApiUserLogin();
     return owner ? `${owner}/opencode-backup` : 'opencode-backup';
@@ -712,6 +775,14 @@ async function resolveFFBackupTarget() {
 async function ffCreateRepo(slug) {
   const [owner, name] = String(slug).split('/');
   if (!name) throw new Error(`slug repo tidak valid: ${slug}`);
+  if (ffIsHF()) {
+    const r = await ffApiRequest('POST', '/api/repos/create', {
+      name: slug, type: 'dataset', private: true,
+    }, 'huggingface.co');
+    if (r.status === 200 || r.status === 201) { log(`repo dataset privat HF dibuat: ${slug}`); return true; }
+    if (r.status === 409 || /already exists/i.test(r.text || '')) { log(`repo HF ${slug} sudah ada — lanjut`); return true; }
+    throw new Error(`gagal membuat repo HF ${slug} (HTTP ${r.status}): ${tailText(r.text, 2)}`);
+  }
   const body = {
     name,
     private: true,
@@ -734,15 +805,16 @@ async function ffCreateRepo(slug) {
 let _ffAskpassFile = null;
 function ffGitEnv() {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-  if (!process.env.GH_TOKEN || process.env.GIT_ASKPASS) return env;
+  const token = backupApiToken();
+  if (!token || process.env.GIT_ASKPASS) return env;
   if (!_ffAskpassFile) {
     try {
       _ffAskpassFile = path.join(os.tmpdir(), `desktop-firefox-askpass-${process.pid}`);
       fs.writeFileSync(_ffAskpassFile, [
         '#!/bin/sh',
         'case "$1" in',
-        "    *Username*) printf '%s\\n' 'x-access-token' ;;",
-        '    *Password*) printf \'%s\\n\' "$GH_TOKEN" ;;',
+        "    *Username*) printf '%s\\n' \"$BACKUP_GIT_USER\" ;;",
+        '    *Password*) printf \'%s\\n\' "$BACKUP_GIT_PASS" ;;',
         '    *) exit 1 ;;',
         'esac',
         '',
@@ -751,7 +823,10 @@ function ffGitEnv() {
   }
   if (_ffAskpassFile) {
     env.GIT_ASKPASS = _ffAskpassFile;
-    env.GH_TOKEN = process.env.GH_TOKEN;
+    // GitHub: user x-access-token (persis pola opencode-backup);
+    // Hugging Face: user "oauth2" dengan token HF sebagai password.
+    env.BACKUP_GIT_USER = ffIsHF() ? 'oauth2' : 'x-access-token';
+    env.BACKUP_GIT_PASS = token;
   }
   return env;
 }
@@ -772,6 +847,38 @@ function normalizeFFRepoUrl(u) {
     .toLowerCase();
 }
 
+// HF menolak file >10MiB di git biasa — snapshot wajib lewat Git LFS.
+// git-lfs dipasang on-demand (sekali per container) khusus provider HF.
+async function ensureGitLfs() {
+  if (!ffIsHF()) return;
+  const v = await runCapture('git', ['lfs', 'version'], { timeoutMs: 30000 });
+  if (v.code === 0) return;
+  if (!settings.autoInstall) {
+    throw new Error('git-lfs belum terpasang dan autoInstall=false — snapshot Hugging Face butuh git-lfs untuk file >10MiB');
+  }
+  setPhase('installing', 'apt-get install git-lfs (dependensi backup Hugging Face)');
+  appendInstallLog(`\n--- [${nowIso()}] install git-lfs untuk backup Hugging Face ---\n`);
+  let r = await runStreaming('apt-get', ['update'], { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 });
+  if (r.code !== 0) throw new Error(`apt-get update (git-lfs) gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+  r = await runStreaming('apt-get', ['install', '-y', '--no-install-recommends', 'git-lfs'],
+    { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 });
+  if (r.code !== 0) throw new Error(`apt-get install git-lfs gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+  const v2 = await runCapture('git', ['lfs', 'version'], { timeoutMs: 30000 });
+  if (v2.code !== 0) throw new Error('git-lfs tetap tidak tersedia setelah install');
+}
+
+function ensureGitAttributes(dir) {
+  // Tambahkan pola LFS untuk tarball snapshot TANPA menimpa
+  // .gitattributes bawaan repo HF (60 baris pola ekstensi umum).
+  const line = 'firefox-profile.tar.gz filter=lfs diff=lfs merge=lfs -text';
+  const p = path.join(dir, '.gitattributes');
+  let content = '';
+  try { content = fs.readFileSync(p, 'utf8'); } catch {}
+  if (content.split(/\r?\n/).includes(line)) return;
+  const sep = content && !content.endsWith('\n') ? '\n' : '';
+  fs.writeFileSync(p, `${content}${sep}${line}\n`);
+}
+
 async function prepareFFClone(target) {
   const branch = settings.firefoxBackupBranch;
   fs.mkdirSync(FF_BACKUP_DIR, { recursive: true });
@@ -788,7 +895,7 @@ async function prepareFFClone(target) {
 
   if (!fs.existsSync(path.join(dir, '.git'))) {
     let r = await gitFF(['clone', '--quiet', target.cloneUrl, dir], { timeoutMs: 180000 });
-    if (r.code !== 0 && settings.firefoxBackupAutoCreate && target.slug && process.env.GH_TOKEN) {
+    if (r.code !== 0 && settings.firefoxBackupAutoCreate && target.slug && backupApiToken()) {
       log(`clone gagal (${tailText(r.stderr)}); mencoba membuat repo ${target.slug} via API...`);
       await ffCreateRepo(target.slug);
       r = await gitFF(['clone', '--quiet', target.cloneUrl, dir], { timeoutMs: 180000 });
@@ -814,6 +921,10 @@ async function prepareFFClone(target) {
   } else {
     await gitFF(['symbolic-ref', 'HEAD', `refs/heads/${branch}`], { cwd: dir });
   }
+  if (ffIsHF()) {
+    const lfs = await gitFF(['lfs', 'install', '--local'], { cwd: dir, timeoutMs: 60000 });
+    if (lfs.code !== 0) throw new Error(`git lfs install --local gagal: ${tailText(lfs.stderr)}`);
+  }
   const head = await gitFF(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: dir });
   return { dir, hasRemoteBranch: hasRemote, hasHead: head.code === 0 };
 }
@@ -821,7 +932,9 @@ async function prepareFFClone(target) {
 async function commitFFPush(dir, sha) {
   const branch = settings.firefoxBackupBranch;
   const msg = `${FF_SNAPSHOT_MARKER} ${nowIso()} firefox-sha256:${sha.slice(0, 12)}`;
-  await gitFF(['add', '--', 'firefox-profile.tar.gz', 'firefox-manifest.json', 'FIREFOX-BACKUP-README.md'], { cwd: dir });
+  const addFiles = ['firefox-profile.tar.gz', 'firefox-manifest.json', 'FIREFOX-BACKUP-README.md'];
+  if (ffIsHF()) addFiles.push('.gitattributes');
+  await gitFF(['add', '--', ...addFiles], { cwd: dir });
   const st = await gitFF(['status', '--porcelain'], { cwd: dir });
   if (!st.stdout.trim()) return { pushed: false, unchanged: true, amended: false };
 
@@ -864,6 +977,7 @@ async function snapshotFirefox(reason = 'manual') {
     if (size < 1024) throw new Error(`snapshot terlalu kecil (${size} byte) — push dibatalkan`);
     const sha = sha256String(fs.readFileSync(tmpTar));
 
+    await ensureGitLfs();
     const target = await resolveFFBackupTarget();
     const prep = await prepareFFClone(target);
     fs.copyFileSync(tmpTar, path.join(prep.dir, 'firefox-profile.tar.gz'));
@@ -877,11 +991,13 @@ async function snapshotFirefox(reason = 'manual') {
       tarSha256: sha,
       tarSize: size,
       repo: target.display,
+      provider: settings.firefoxBackupProvider,
       branch: settings.firefoxBackupBranch,
       note: 'Restore: berhenti dulu sesi desktop/Firefox, lalu tar -xzf firefox-profile.tar.gz -C /data/desktop/home',
     };
     fs.writeFileSync(path.join(prep.dir, 'firefox-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
     fs.writeFileSync(path.join(prep.dir, 'FIREFOX-BACKUP-README.md'), FF_BACKUP_README);
+    if (ffIsHF()) ensureGitAttributes(prep.dir);
 
     const result = await commitFFPush(prep.dir, sha);
     backupState.lastAt = manifest.createdAt;
@@ -933,8 +1049,11 @@ async function backupLoop() {
 function ffBackupStatus() {
   return {
     enabled: settings ? settings.firefoxBackupEnabled : true,
+    provider: settings ? settings.firefoxBackupProvider : 'huggingface',
     intervalSec: settings ? settings.firefoxBackupIntervalSec : 600,
-    repo: settings && settings.firefoxBackupRepo ? settings.firefoxBackupRepo : '(repo opencode-backup yang sama)',
+    repo: settings && settings.firefoxBackupRepo
+      ? settings.firefoxBackupRepo
+      : (ffIsHF() ? '(<userHF>/backup di Hugging Face)' : '(repo opencode-backup yang sama)'),
     branch: settings ? settings.firefoxBackupBranch : 'main',
     rolling: settings ? settings.firefoxBackupRolling : true,
     dir: FF_BACKUP_DIR,
@@ -1370,7 +1489,12 @@ pre{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;white-space:
 <label><input type="checkbox" id="ffEnabled"> Backup profil Firefox ke GitHub</label>
 <p class="hint">Snapshot profil Firefox (riwayat, bookmark, cookie, login tersimpan — tanpa cache) berkala ke repo privat yang sama dengan backup DB OpenCode.</p>
 <label>Interval backup Firefox (detik, 60–86400)</label><input type="number" id="ffInterval">
-<label>Repo backup Firefox (kosongkan = repo opencode-backup yang sama)</label><input type="text" id="ffRepo" placeholder="kosong = opencode-backup">
+<label>Provider backup Firefox</label>
+<select id="ffProvider" style="padding:.45rem;border:1px solid #cbd5e1;border-radius:4px;width:100%">
+<option value="huggingface">Hugging Face — dataset privat</option>
+<option value="github">GitHub — repo opencode-backup</option>
+</select>
+<label>Repo backup Firefox (HF: kosong = &lt;user&gt;/backup; GitHub: kosong = opencode-backup)</label><input type="text" id="ffRepo" placeholder="kosong = default provider">
 <label><input type="checkbox" id="ffRolling"> Rolling commit (satu commit snapshot, berbagi dengan OpenCode)</label>
 <button id="ffBackupBtn">Snapshot Firefox Sekarang</button>
 <button id="loadBtn">Muat Pengaturan</button> <button id="saveBtn">Simpan + Restart KasmVNC</button>
@@ -1399,6 +1523,7 @@ $('loadBtn').onclick = async () => {
     $('ffInterval').value = s.firefoxBackupIntervalSec || 600;
     $('ffRepo').value = s.firefoxBackupRepo || '';
     $('ffRolling').checked = s.firefoxBackupRolling !== false;
+    $('ffProvider').value = s.firefoxBackupProvider || 'huggingface';
     $('password').value = '';
     out(s);
   } catch (e) { out(String(e)); }
@@ -1421,6 +1546,7 @@ $('saveBtn').onclick = async () => {
       internalPort: Number($('internalPort').value), publicPrefix: $('publicPrefix').value.trim(),
       autoInstall: $('autoInstall').checked,
       firefoxBackupEnabled: $('ffEnabled').checked,
+      firefoxBackupProvider: $('ffProvider').value,
       firefoxBackupIntervalSec: Number($('ffInterval').value),
       firefoxBackupRepo: $('ffRepo').value.trim(),
       firefoxBackupRolling: $('ffRolling').checked,

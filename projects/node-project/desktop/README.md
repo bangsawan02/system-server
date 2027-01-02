@@ -138,17 +138,30 @@ proxy; klien jatuh ke websocket).
 
 Profil Firefox (`.config/mozilla/firefox/` dan `.mozilla/` bila ada —
 riwayat, bookmark, cookie, login tersimpan; **cache dikecualikan**) di-snapshot
-berkala sebagai `firefox-profile.tar.gz` + `firefox-manifest.json` ke repo
-GitHub privat **yang sama** dengan backup DB OpenCode
-(`<owner>/opencode-backup` dari `SYSTEM_REPO_URL`, atau slug/URL di
-`firefoxBackupRepo`), meniru mekanisme project `opencode-backup`:
+berkala sebagai `firefox-profile.tar.gz` + `firefox-manifest.json`, meniru
+mekanisme project `opencode-backup`. Tujuan default-nya sekarang dataset
+repo **privat di Hugging Face** bernama `backup`
+(`<userHF>/backup`, dibuat otomatis via API bila belum ada):
 
-- commit **rolling satu commit** bermarker sama (`opencode-backup:`) —
-  kedua project me-`amend` commit yang sama, jadi repo berisi satu
-  snapshot terbaru DB OpenCode *dan* profil Firefox berdampingan;
+- provider `huggingface` (default): clone/push git ke
+  `huggingface.co/datasets/<user>/backup.git` dengan kredensial
+  `oauth2` + token HF. Token dibaca dari env `HF_TOKEN`, atau dari file
+  `$FIREFOX_BACKUP_DIR/hf-token` (mode 600, **tidak pernah di-commit**).
+  Token fine-grained scoped-repo bisa ditolak `whoami-v1` — bila begitu
+  isi `firefoxBackupRepo` eksplisit (`<user>/backup`) atau env `HF_USERNAME`.
+  Karena HF menolak file >10MiB di git biasa, tarball snapshot dikirim
+  lewat **Git LFS** (`git-lfs` dipasang on-demand, `git lfs install
+  --local` per-clone, pola `.gitattributes` ditambahkan tanpa menimpa
+  bawaan HF) — amend rolling ter-force-with-lease juga diterima HF,
+  terverifikasi;
+- provider `github`: seperti sebelumnya — repo privat yang sama dengan
+  backup DB OpenCode (`<owner>/opencode-backup`), commit **rolling satu
+  commit bermarker sama** (`opencode-backup:`) yang di-`amend` bergantian
+  oleh kedua project (`opencode.db.gz` + `firefox-profile.tar.gz`
+  berdampingan);
 - clone lokal terpisah di `/data/firefox-backup/repo` (+ `state.json`),
-  auth lewat `GH_TOKEN` (askpass, pola sama), repo dibuat privat otomatis
-  via API bila belum ada (`firefoxBackupAutoCreate`);
+  repo tujuan dibuat privat otomatis via API bila belum ada
+  (`firefoxBackupAutoCreate`);
 - interval default 600 detik (`firefoxBackupIntervalSec`), snapshot
   pertama ±30 detik setelah wrapper start. Atur lewat halaman
   `/desktop/__settings` atau `PUT /__settings` (field `firefoxBackup*`),
