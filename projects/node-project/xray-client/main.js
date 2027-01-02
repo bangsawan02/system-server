@@ -213,7 +213,10 @@ function parseVless(uri) {
   const rawHost = dec(m[2]);
   const placeholder = !rawHost || rawHost.startsWith('<') || /SERVER_IP_OR_DOMAIN/i.test(rawHost);
   const hostOverride = cfg('XRAY_CLIENT_HOST', '').trim();
-  const host = hostOverride || rawHost;
+  // Override host HANYA untuk placeholder: link dengan host asli
+  // (mis. yang ditempel dari dashboard) dipakai apa adanya, tidak
+  // boleh ditimpa override lama dari settings/env.
+  const host = placeholder && hostOverride ? hostOverride : rawHost;
   return {
     uuid: dec(m[1]),
     host,

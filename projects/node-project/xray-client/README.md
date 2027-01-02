@@ -30,7 +30,9 @@ mengubah project tersebut selain env proxynya.
   proses xray tidak dinyalakan. Ganti host di `client.txt`, atau set
   `XRAY_CLIENT_HOST` (env/`settings.json`) — di deployment ini server
   Xray satu host dengan client, jadi `127.0.0.1` sahih (sudah terisi
-  di `/data/xray-client/settings.json`).
+  di `/data/xray-client/settings.json`). Override itu **hanya**
+  dipakai untuk host placeholder; link dengan host asli selalu
+  dipakai apa adanya.
 - Config client di-generate ke `/data/xray-client/config.json`
   (mode 600; berisi UUID + REALITY public key — jangan pernah commit).
   Routing bawaannya: tujuan `localhost`/IP privat → `direct`, sisanya →
