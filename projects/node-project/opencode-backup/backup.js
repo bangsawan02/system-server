@@ -87,6 +87,16 @@ function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+function pidCmdlineIncludes(pid, needle) {
+  if (!isPidAlive(pid)) return false;
+  try {
+    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').toLowerCase();
+    return cmd.includes(String(needle || '').toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function readTextSafe(p) {
   try { return fs.readFileSync(p, 'utf8'); } catch { return ''; }
 }
@@ -762,19 +772,24 @@ async function inspectDb(dbFile) {
   return null;
 }
 
-function dbHasUserData(dbFile) {
-  // Sinkron best-effort untuk keputusan startup: hanya dipakai membaca DB
-  // lokal; bila inspeksi gagal anggap kosong (restore percobaan hanya
-  // berjalan saat OpenCode mati dan selalu ada salinan pre-restore).
+function inspectDbUserDataState(dbFile) {
+  // Mengembalikan 'yes' (ada baris sesi/pesan), 'empty' (berhasil dicek dan
+  // kosong), atau 'unknown' (gagal diperiksa/timeout/korup — jangan anggap kosong).
+  if (!fs.existsSync(dbFile)) return 'empty';
+  try {
+    if (fs.statSync(dbFile).size === 0) return 'empty';
+  } catch {
+    return 'unknown';
+  }
   try {
     const { spawnSync: ss } = require('child_process');
     const r = ss('python3', ['-c', PY_INSPECT, dbFile], { encoding: 'utf8', timeout: 15000 });
     if (r.status === 0 && r.stdout.trim()) {
       const info = JSON.parse(r.stdout.trim().split('\n').pop());
-      return CONTENT_TABLES.some((t) => (info.counts && info.counts[t] > 0));
+      return CONTENT_TABLES.some((t) => (info.counts && info.counts[t] > 0)) ? 'yes' : 'empty';
     }
   } catch {}
-  return false;
+  return 'unknown';
 }
 
 async function snapshotDb(src, dest) {
@@ -976,11 +991,30 @@ async function restoreWithCycle({ tmpFile, sha, dest, target, reason, ts }) {
       + 'relaunch cadangan tidak tersedia, mengandalkan watchdog entrypoint');
   }
 
-  fs.mkdirSync(preRestoreDir(), { recursive: true });
-  const prePath = path.join(preRestoreDir(), `opencode-${ts}.db`);
-  await snapshotDb(dest, prePath);
-  if (!(await verifyIntegrity(prePath))) {
-    throw new Error('salinan pre-restore gagal integrity_check — restore dibatalkan sebelum OpenCode berhenti');
+  let prePath = null;
+  let preVerified = false;
+  if (fs.existsSync(dest) && fs.statSync(dest).size > 0) {
+    fs.mkdirSync(preRestoreDir(), { recursive: true });
+    prePath = path.join(preRestoreDir(), `opencode-${ts}.db`);
+    try {
+      await snapshotDb(dest, prePath);
+      preVerified = await verifyIntegrity(prePath);
+    } catch (err) {
+      log(`PERINGATAN: snapshot pre-restore gagal (${err.message}) — menyimpan salinan mentah lalu tetap lanjut restore`);
+    }
+    if (!preVerified) {
+      try { fs.unlinkSync(prePath); } catch {}
+      const rawPre = path.join(preRestoreDir(), `opencode-${ts}.raw.db`);
+      let copiedAny = false;
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        const p = dest + suffix;
+        if (fs.existsSync(p)) {
+          try { fs.copyFileSync(p, rawPre + suffix); copiedAny = true; } catch {}
+        }
+      }
+      prePath = copiedAny ? rawPre : null;
+      log(`PERINGATAN: DB lokal tidak lolos integrity_check — salinan mentah disimpan (${prePath || 'tidak ada'}) dan restore tetap dilanjutkan`);
+    }
   }
 
   const staged = `${dest}.restore-${ts}.tmp`;
@@ -998,7 +1032,7 @@ async function restoreWithCycle({ tmpFile, sha, dest, target, reason, ts }) {
   // Balapan watchdog: instance baru sudah terlanjur start sebelum file
   // ditukar? Bila ya, batalkan dengan aman — DB lama tetap berjalan.
   const guardPid = Number.parseInt(readTextSafe(pidFilePath()), 10);
-  if (portListening(port) || (guardPid && guardPid !== pid && isPidAlive(guardPid))) {
+  if (portListening(port) || (guardPid && guardPid !== pid && pidCmdlineIncludes(guardPid, 'opencode'))) {
     discardStaged();
     const msg = 'OpenCode sudah start lagi sebelum snapshot terpasang — snapshot tidak jadi dipasang '
       + 'dan database lama tetap berjalan. Coba tombol Restore lagi.';
@@ -1025,15 +1059,17 @@ async function restoreWithCycle({ tmpFile, sha, dest, target, reason, ts }) {
     // Gagal start: rollback ke salinan pre-restore lalu coba start lagi.
     let rolledBack = false;
     try {
-      const stagedRollback = `${dest}.restore-${ts}.rollback.tmp`;
-      fs.copyFileSync(prePath, stagedRollback);
-      try { fs.chmodSync(stagedRollback, 0o600); } catch {}
-      installStagedSnapshot(stagedRollback, dest);
-      if (launch) {
-        const rp = relaunchFromSpec(launch);
-        if (rp) {
-          writePidFile(rp);
-          rolledBack = await waitForPort(port, 30000);
+      if (prePath && preVerified && fs.existsSync(prePath)) {
+        const stagedRollback = `${dest}.restore-${ts}.rollback.tmp`;
+        fs.copyFileSync(prePath, stagedRollback);
+        try { fs.chmodSync(stagedRollback, 0o600); } catch {}
+        installStagedSnapshot(stagedRollback, dest);
+        if (launch) {
+          const rp = relaunchFromSpec(launch);
+          if (rp) {
+            writePidFile(rp);
+            rolledBack = await waitForPort(port, 30000);
+          }
         }
       }
     } catch (err) {
@@ -1066,7 +1102,7 @@ async function restoreWithCycle({ tmpFile, sha, dest, target, reason, ts }) {
 function opencodeRunning() {
   const raw = readTextSafe(pidFilePath());
   const pid = Number.parseInt(raw, 10);
-  return Number.isInteger(pid) && pid > 0 && isPidAlive(pid) ? pid : 0;
+  return Number.isInteger(pid) && pid > 0 && pidCmdlineIncludes(pid, 'opencode') ? pid : 0;
 }
 
 async function doBackup(reason = 'interval') {
@@ -1193,11 +1229,13 @@ async function doRestore({ force = false, restartOpencode = false, reason = 'man
 
     const manifest = readJsonSafe(path.join(prep.dir, 'manifest.json'));
     const destExists = fs.existsSync(dest) && fs.statSync(dest).size > 0;
-    if (destExists && !force) {
-      const msg = `database lokal sudah berisi (${dest}) — restore dilewati. `
-        + 'Pakai --force / OPENCODE_RESTORE_FORCE=1 untuk menimpa (salinan lama disimpan di pre-restore/).';
+    const dataState = destExists ? inspectDbUserDataState(dest) : 'empty';
+    if (destExists && dataState !== 'empty' && !force) {
+      const msg = dataState === 'unknown'
+        ? `database lokal (${dest}) tidak bisa diverifikasi isinya — restore dilewati demi keamanan. Pakai --force untuk menimpa (salinan lama disimpan di pre-restore/).`
+        : `database lokal sudah berisi data sesi (${dest}) — restore dilewati. Pakai --force / OPENCODE_RESTORE_FORCE=1 untuk menimpa (salinan lama disimpan di pre-restore/).`;
       log(`restore (${reason}) dilewati: ${msg}`);
-      return { skipped: 'target-exists', reason, repo: target.display };
+      return { skipped: dataState === 'unknown' ? 'target-unknown' : 'target-exists', reason, repo: target.display };
     }
 
     fs.mkdirSync(tmpDir(), { recursive: true });
@@ -1267,8 +1305,12 @@ async function startupRestoreCheck() {
   if (!backupEnabled()) return;
   const db = dbPath();
   const runningPid = opencodeRunning();
-  let hasData = false;
-  try { hasData = fs.existsSync(db) && fs.statSync(db).size > 0 && dbHasUserData(db); } catch {}
+  const dataState = inspectDbUserDataState(db);
+  if (dataState === 'unknown') {
+    log(`PERINGATAN: isi database lokal (${db}) tidak bisa diperiksa — auto-restore startup dilewati demi keamanan.`);
+    return;
+  }
+  const hasData = dataState === 'yes';
   if (runningPid) {
     if (!hasData) {
       // OpenCode terlanjur start dengan DB kosong (mis. boot pertama di

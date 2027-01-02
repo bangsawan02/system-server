@@ -189,17 +189,16 @@ def copy_tree(src, rel_base):
             if os.path.islink(src_f):
                 continue
             if name.endswith(".db"):
+                # Jangan pernah copy .db mentah tanpa -wal/-shm saat mode interval
+                # (berisiko korup atau kehilangan transaksi terbaru di WAL).
+                s_conn = sqlite3.connect(f"file:{src_f}?mode=ro", uri=True, timeout=10.0)
+                d_conn = sqlite3.connect(dst_f)
                 try:
-                    s_conn = sqlite3.connect(f"file:{src_f}?mode=ro", uri=True, timeout=5.0)
-                    d_conn = sqlite3.connect(dst_f)
-                    try:
-                        s_conn.backup(d_conn)
-                    finally:
-                        d_conn.close()
-                        s_conn.close()
-                    continue
-                except Exception:
-                    pass
+                    s_conn.backup(d_conn)
+                finally:
+                    d_conn.close()
+                    s_conn.close()
+                continue
             shutil.copy2(src_f, dst_f)
 
 state_rel = os.path.relpath(state_dir, oc_home)
@@ -268,6 +267,8 @@ opencode_restore_data() {
       echo "[entrypoint] data OpenCode sudah ada di $OPENCODE_STATE_DIR — lewati restore arsip (set OPENCODE_RESTORE_FORCE=1 untuk menimpa)"
     elif tar -tzf "$OPENCODE_BACKUP_FILE" >/dev/null 2>&1; then
       echo "[entrypoint] merestore data OpenCode dari $OPENCODE_BACKUP_FILE ..."
+      # Hapus WAL/SHM/journal lama sebelum menimpa DB agar SQLite tidak korup.
+      find "$OPENCODE_STATE_DIR" -type f \( -name '*.db-wal' -o -name '*.db-shm' -o -name '*.db-journal' \) -delete 2>/dev/null || true
       if tar -xzf "$OPENCODE_BACKUP_FILE" -C "$OPENCODE_HOME"; then
         ensure_opencode_dirs || true
         echo "[entrypoint] restore OpenCode berhasil"
