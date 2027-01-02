@@ -113,6 +113,9 @@ services:
       FIREFOX_BACKUP_INTERVAL_SEC: "${FIREFOX_BACKUP_INTERVAL_SEC:-600}"
       FIREFOX_BACKUP_REPO: "${FIREFOX_BACKUP_REPO:-}"
       FIREFOX_BACKUP_DIR: "${FIREFOX_BACKUP_DIR:-/data/firefox-backup}"
+      # UUID persisten Xray (opsional; XRAY_UUID menjadi alias prioritas lebih tinggi).
+      UUID: "${UUID:-}"
+      XRAY_UUID: "${XRAY_UUID:-}"
       # Host publik Xray (opsional; override runtime juga bisa lewat /data/container-runtime/front-proxy.json).
       XRAY_CLIENT_HOST: "${XRAY_CLIENT_HOST:-}"
       # GitHub webhook sync instan (opsional).

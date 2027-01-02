@@ -5,9 +5,10 @@
 # PATH, lalu otomatis diunduh dari rilis resmi XTLS/Xray-core ke cache
 # toolchain (${TOOLCHAIN_DIR:-/data/toolchains}/xray/<tag>/xray).
 # Config + rahasia TIDAK disimpan di folder project ini, melainkan di
-# ${XRAY_DATA_DIR:-/data/xray}/ (config.json & client.txt, mode 600).
-# Config dibuat otomatis pada run pertama; hapus config.json untuk membuat
-# ulang UUID/key baru.
+# ${XRAY_DATA_DIR:-/data/xray}/ (config.json, uuid & client.txt, mode 600).
+# UUID dimuat dari env XRAY_UUID / UUID (bila diset) dan disimpan persisten di
+# ${XRAY_DATA_DIR:-/data/xray}/uuid; bila env kosong, memakai file uuid atau
+# config yang sudah ada (hapus uuid & config.json untuk generate baru).
 set -eu
 # pipefail hanya opsional: didukung bash (host native) dan ash baru
 # (container alpine), tapi tidak semua sh — gagal di sini tidak boleh
@@ -157,7 +158,47 @@ fi
 mkdir -p "$DATA_DIR/logs"
 CONFIG="$DATA_DIR/config.json"
 CLIENT_FILE="$DATA_DIR/client.txt"
+UUID_FILE="$DATA_DIR/uuid"
 umask 077
+
+trim_ws() {
+    printf '%s' "$1" | tr -d '[:space:]'
+}
+
+is_valid_uuid() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+save_uuid_file() {
+    _uuid_tmp="${UUID_FILE}.tmp.$$"
+    printf '%s\n' "$1" > "$_uuid_tmp"
+    chmod 600 "$_uuid_tmp" 2>/dev/null || true
+    mv -f "$_uuid_tmp" "$UUID_FILE"
+}
+
+generate_uuid() {
+    _gen_out="$("$BIN" uuid 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -z "$_gen_out" ] && command -v python3 >/dev/null 2>&1; then
+        _gen_out="$(python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [ -z "$_gen_out" ] && [ -r /proc/sys/kernel/random/uuid ]; then
+        _gen_out="$(tr -d '[:space:]' < /proc/sys/kernel/random/uuid 2>/dev/null || true)"
+    fi
+    printf '%s' "$_gen_out"
+}
+
+# Baca env sebelum ada variabel lain.
+ENV_UUID="$(trim_ws "${XRAY_UUID:-${UUID:-}}")"
+if [ -n "$ENV_UUID" ]; then
+    ENV_UUID="$(printf '%s' "$ENV_UUID" | tr 'A-F' 'a-f')"
+    if ! is_valid_uuid "$ENV_UUID"; then
+        log "env UUID/XRAY_UUID tidak valid (harus format UUID 8-4-4-4-12)"
+        exit 1
+    fi
+fi
 
 # --- Generate config pada run pertama ----------------------------------------
 if [ ! -f "$CONFIG" ]; then
@@ -168,12 +209,26 @@ if [ ! -f "$CONFIG" ]; then
     DEST="${XRAY_REALITY_DEST:-www.microsoft.com:443}"
     SNI="${XRAY_REALITY_SERVER_NAME:-${DEST%%:*}}"
 
-    # UUID klien PERMANEN (terpin): deploy baru selalu memakai UUID yang sama
-    # supaya link klien stabil lintas install. Install yang config-nya sudah
-    # terbuat tetap memakai UUID lama di config.json sampai config itu dihapus.
-    # Rotasi UUID = ganti nilai ini + hapus config.json di server tujuan.
-    # XRAY_UUID tetap bisa override untuk deploy khusus (sekali jalan).
-    UUID="${XRAY_UUID:-a3c8142c-d2bf-4ca3-adc2-5eeab5817770}"
+    # Urutan UUID persisten: env XRAY_UUID -> env UUID -> file $UUID_FILE -> generate baru.
+    ACTIVE_UUID=""
+    if [ -n "$ENV_UUID" ]; then
+        ACTIVE_UUID="$ENV_UUID"
+    elif [ -f "$UUID_FILE" ]; then
+        SAVED_UUID="$(trim_ws "$(cat "$UUID_FILE" 2>/dev/null || true)" | tr 'A-F' 'a-f')"
+        if is_valid_uuid "$SAVED_UUID"; then
+            ACTIVE_UUID="$SAVED_UUID"
+        else
+            log "peringatan: $UUID_FILE tidak valid, akan generate UUID baru"
+        fi
+    fi
+    if [ -z "$ACTIVE_UUID" ]; then
+        ACTIVE_UUID="$(generate_uuid | tr 'A-F' 'a-f')"
+    fi
+    if [ -z "$ACTIVE_UUID" ] || ! is_valid_uuid "$ACTIVE_UUID"; then
+        log "gagal menyiapkan UUID yang valid"
+        exit 1
+    fi
+    save_uuid_file "$ACTIVE_UUID"
 
     PRIV="${XRAY_REALITY_PRIVATE_KEY:-}"
     PUB="${XRAY_REALITY_PUBLIC_KEY:-}"
@@ -187,14 +242,14 @@ if [ ! -f "$CONFIG" ]; then
         SHORT_ID="$(head -c 8 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)"
         [ -n "$SHORT_ID" ] || SHORT_ID="0123456789abcdef"
     fi
-    if [ -z "$PRIV" ] || [ -z "$PUB" ] || [ -z "$UUID" ]; then
+    if [ -z "$PRIV" ] || [ -z "$PUB" ] || [ -z "$ACTIVE_UUID" ]; then
         log "gagal generate UUID/REALITY key"; exit 1
     fi
     CLIENT_HOST="${XRAY_CLIENT_HOST:-<SERVER_IP_OR_DOMAIN>}"
     log "membuat config baru di $CONFIG (listen $LISTEN:$PORT, VLESS+REALITY+Vision, target $DEST)"
 
     if command -v python3 >/dev/null 2>&1; then
-        GEN_LISTEN="$LISTEN" GEN_PORT="$PORT" GEN_UUID="$UUID" GEN_PRIV="$PRIV" GEN_PUB="$PUB" \
+        GEN_LISTEN="$LISTEN" GEN_PORT="$PORT" GEN_UUID="$ACTIVE_UUID" GEN_PRIV="$PRIV" GEN_PUB="$PUB" \
         GEN_SHORT="$SHORT_ID" GEN_DEST="$DEST" GEN_SNI="$SNI" GEN_CLIENT_HOST="$CLIENT_HOST" \
         GEN_ACCESS="$DATA_DIR/logs/access.log" GEN_ERROR="$DATA_DIR/logs/error.log" \
         python3 - "$CONFIG" "$CLIENT_FILE" <<'PYEOF'
@@ -240,7 +295,7 @@ PYEOF
     "listen": "$LISTEN",
     "port": $PORT,
     "protocol": "vless",
-    "settings": {"clients": [{"id": "$UUID", "flow": "xtls-rprx-vision"}], "decryption": "none"},
+    "settings": {"clients": [{"id": "$ACTIVE_UUID", "flow": "xtls-rprx-vision"}], "decryption": "none"},
     "streamSettings": {"network": "tcp", "security": "reality",
       "realitySettings": {"show": false, "target": "$DEST", "xver": 0,
                           "serverNames": ["$SNI"], "privateKey": "$PRIV", "shortIds": ["$SHORT_ID"]}}
@@ -249,21 +304,56 @@ PYEOF
 }
 EOF
         cat > "$CLIENT_FILE" <<EOF
-UUID: $UUID
+UUID: $ACTIVE_UUID
 PublicKey (pbk): $PUB
 ShortId (sid): $SHORT_ID
 SNI: $SNI
 Port: $PORT
 Flow: xtls-rprx-vision
-URI: vless://$UUID@$CLIENT_HOST:$PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SNI&fp=chrome&pbk=$PUB&sid=$SHORT_ID&type=tcp&headerType=none#Xray-Reality
+URI: vless://$ACTIVE_UUID@$CLIENT_HOST:$PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SNI&fp=chrome&pbk=$PUB&sid=$SHORT_ID&type=tcp&headerType=none#Xray-Reality
 EOF
     fi
     chmod 600 "$CONFIG" "$CLIENT_FILE" 2>/dev/null || true
     log "config tersimpan (600). Link klien: $CLIENT_FILE"
 else
     log "memakai config yang sudah ada: $CONFIG"
-    # Pulihkan client.txt bila terhapus (public key diturunkan dari private key di config).
-    if [ ! -f "$CLIENT_FILE" ] && command -v python3 >/dev/null 2>&1; then
+    REGEN_CLIENT=0
+    if command -v python3 >/dev/null 2>&1; then
+        CUR_UUID="$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["inbounds"][0]["settings"]["clients"][0]["id"])' "$CONFIG" 2>/dev/null | tr -d '[:space:]' | tr 'A-F' 'a-f' || true)"
+        if [ -n "$ENV_UUID" ]; then
+            if [ "$CUR_UUID" != "$ENV_UUID" ]; then
+                GEN_CONFIG="$CONFIG" GEN_UUID="$ENV_UUID" python3 - <<'PYEOF'
+import json, os
+p = os.environ["GEN_CONFIG"]
+with open(p, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+cfg["inbounds"][0]["settings"]["clients"][0]["id"] = os.environ["GEN_UUID"]
+tmp = p + ".tmp." + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+os.replace(tmp, p)
+PYEOF
+                save_uuid_file "$ENV_UUID"
+                REGEN_CLIENT=1
+                log "UUID di config.json dan $UUID_FILE diperbarui dari env UUID/XRAY_UUID"
+            else
+                SAVED_UUID="$(trim_ws "$(cat "$UUID_FILE" 2>/dev/null || true)" | tr 'A-F' 'a-f')"
+                if [ "$SAVED_UUID" != "$ENV_UUID" ]; then
+                    save_uuid_file "$ENV_UUID"
+                fi
+            fi
+        elif is_valid_uuid "$CUR_UUID"; then
+            SAVED_UUID="$(trim_ws "$(cat "$UUID_FILE" 2>/dev/null || true)" | tr 'A-F' 'a-f')"
+            if [ "$SAVED_UUID" != "$CUR_UUID" ]; then
+                save_uuid_file "$CUR_UUID"
+            fi
+        fi
+    elif [ -n "$ENV_UUID" ]; then
+        log "peringatan: python3 tidak tersedia untuk menyinkronkan env UUID ke $CONFIG"
+    fi
+    # Pulihkan/perbarui client.txt bila terhapus atau UUID baru disinkronkan.
+    if { [ "$REGEN_CLIENT" = "1" ] || [ ! -f "$CLIENT_FILE" ]; } && command -v python3 >/dev/null 2>&1; then
         if CLIENT_DERIVED="$("$BIN" x25519 -i "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"])' "$CONFIG" 2>/dev/null)" 2>/dev/null)"; then
             GEN_PUB_DERIVED="$(printf '%s\n' "$CLIENT_DERIVED" | grep -i 'public' | head -n 1 | sed 's/^[^:]*: *//' | tr -d '\r' || true)"
             if [ -n "$GEN_PUB_DERIVED" ]; then
@@ -282,13 +372,20 @@ pub = os.environ["GEN_PUB"]
 host = os.environ["GEN_CLIENT_HOST"]
 link = ("vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality"
         "&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#Xray-Reality") % (uuid, host, port, sni, pub, sid)
-fd = os.open(os.environ["GEN_CLIENT_FILE"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w") as f:
+target = os.environ["GEN_CLIENT_FILE"]
+tmp = target + ".tmp." + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
     f.write("URI (ganti host dengan IP/domain server bila belum terisi):\n%s\n\n" % link)
     f.write("UUID: %s\nPublicKey (pbk): %s\nShortId (sid): %s\nSNI: %s\nPort: %s\nFlow: xtls-rprx-vision\n"
             % (uuid, pub, sid, sni, port))
+os.replace(tmp, target)
 PYEOF
-                log "client.txt dipulihkan dari config: $CLIENT_FILE"
+                if [ "$REGEN_CLIENT" = "1" ]; then
+                    log "client.txt diperbarui dari config: $CLIENT_FILE"
+                else
+                    log "client.txt dipulihkan dari config: $CLIENT_FILE"
+                fi
             fi
         fi
     fi

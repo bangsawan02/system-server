@@ -24,6 +24,7 @@ bukan di folder ini, supaya tidak ikut repo/`git clean` saat sync:
 ```
 {XRAY_DATA_DIR:-/data/xray}/
 ├── config.json   # 600 — berisi UUID + private key REALITY
+├── uuid          # 600 — UUID klien persisten (dari env UUID/XRAY_UUID atau auto-generate)
 ├── client.txt    # 600 — URI vless://... siap impor ke klien (ganti <SERVER_IP_OR_DOMAIN>)
 └── logs/
 ```
@@ -82,9 +83,10 @@ Tidak perlu memanggil API manual setelah project ini ter-commit:
    jadi tidak dobel.
 3. Pada run pertama di container tujuan, `run.sh` mengunduh Xray resmi
    ke `/data/toolchains/xray/<tag>/` dan membuat config + rahasia baru
-   di `/data/xray/` — semua persisten lintas sync. UUID klien terpin
-   permanen di `run.sh`, jadi UUID-nya sama di semua deploy; pasangan
-   key REALITY + short ID tetap per-install (dari `/data/xray/`), jadi
+   di `/data/xray/` — semua persisten lintas sync. UUID klien dimuat dari
+   env `UUID` (atau `XRAY_UUID`) dan disimpan persisten di `/data/xray/uuid`;
+   bila env kosong pada deploy baru, UUID di-generate lalu dipersistenkan.
+   Pasangan key REALITY + short ID tetap per-install (dari `/data/xray/`), jadi
    ambil URI final dari `client.txt` masing-masing server.
 
 Batasan yang memang tidak bisa diambil alih sync: sync hanya mengubah
@@ -142,7 +144,7 @@ listen/port berbeda.
 | `XRAY_DATA_DIR` | `/data/xray` | Folder config/log (fallback `./data` bila `/data` tak bisa ditulis) |
 | `XRAY_LISTEN` | `0.0.0.0` | Interface inbound |
 | `XRAY_PORT` | `443` | Port inbound |
-| `XRAY_UUID` | terpin permanen di `run.sh` | UUID klien (deploy baru selalu sama; override hanya untuk deploy khusus). Rotasi: ganti nilai terpin + hapus `config.json` di server tujuan |
+| `UUID` / `XRAY_UUID` | persisten di `${DATA_DIR}/uuid` | UUID klien (format `8-4-4-4-12`). `XRAY_UUID` lebih prioritas daripada `UUID`; bila berubah, `config.json` & `client.txt` disinkronkan saat restart |
 | `XRAY_REALITY_PRIVATE_KEY` / `XRAY_REALITY_PUBLIC_KEY` | di-generate (`xray x25519`) | Pasangan key REALITY |
 | `XRAY_REALITY_SHORT_ID` | di-generate (16 hex) | Short ID klien |
 | `XRAY_REALITY_DEST` | `www.microsoft.com:443` | Target REALITY (harus dukung TLS 1.3 + HTTP/2) |
