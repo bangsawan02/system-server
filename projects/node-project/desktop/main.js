@@ -57,6 +57,9 @@ const KASMPASSWD_FILE = path.join(HOME_DIR, '.kasmpasswd');
 const KASMPASSWD_FP_FILE = path.join(DESKTOP_DIR, 'kasmpasswd.fingerprint');
 const INSTALL_LOG = path.join(LOGS_DIR, 'install.log');
 const KASM_LOG = path.join(LOGS_DIR, 'kasmvncserver.log');
+const TLS_DIR = path.join(DESKTOP_DIR, 'tls');
+const TLS_CERT = path.join(TLS_DIR, 'server.crt');
+const TLS_KEY = path.join(TLS_DIR, 'server.key');
 const OS_USER = 'desktop'; // user unix pemilik sesi XFCE (terpisah dari user login VNC)
 const XFCE_PACKAGES = [
   'xfce4-session', 'xfwm4', 'xfce4-panel', 'xfdesktop4', 'thunar',
@@ -127,7 +130,7 @@ function pidCmdlineIncludes(pid, needle) {
   try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(needle); } catch { return true; }
 }
 function ensureDirs() {
-  for (const d of [DESKTOP_DIR, HOME_DIR, VNC_DIR, RUN_DIR, LOGS_DIR, DOWNLOADS_DIR]) {
+  for (const d of [DESKTOP_DIR, HOME_DIR, VNC_DIR, RUN_DIR, LOGS_DIR, DOWNLOADS_DIR, TLS_DIR]) {
     try { fs.mkdirSync(d, { recursive: true }); } catch {}
   }
 }
@@ -462,9 +465,19 @@ function generatedYaml() {
     '  use_ipv4: true',
     '  use_ipv6: false',
     '  ssl:',
+    `    pem_certificate: ${TLS_CERT}`,
+    `    pem_key: ${TLS_KEY}`,
     '    require_ssl: false',
     'user_session:',
     '  idle_timeout: never',
+    'security:',
+    '  brute_force_protection:',
+    '    # Semua pengunjung tampak dari 127.0.0.1 (front-proxy + wrapper), jadi',
+    '    # blacklist berbasis IP hanya akan mengunci pengguna sah itu sendiri',
+    '    # setelah salah password beberapa kali. Perlindungan cukup BasicAuth',
+    '    # KasmVNC (password kuat di settings) + bind loopback internal.',
+    '    blacklist_threshold: 1000000',
+    '    blacklist_timeout: 10',
     'command_line:',
     '  prompt: false',
     'server:',
@@ -474,9 +487,33 @@ function generatedYaml() {
   ].join('\n');
 }
 
+function ensureTlsCert() {
+  // kasmvncserver (CheckSslCertReadable) selalu menuntut file cert+key
+  // dari network.ssl.* terbaca user sesi, walau protocol=http dan
+  // require_ssl=false. Default snakeoil (/etc/ssl/private, 640
+  // root:ssl-cert) biasanya tidak terbaca user `desktop`, jadi dibuat
+  // pasangan cert/key sendiri di DESKTOP_DIR (persisten, milik user sesi).
+  if (fs.existsSync(TLS_CERT) && fs.existsSync(TLS_KEY)) return;
+  log(`membuat cert/key TLS lokal di ${TLS_DIR}`);
+  const r = runQuiet('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
+    '-days', '3650', '-subj', '/CN=localhost', '-keyout', TLS_KEY, '-out', TLS_CERT]);
+  if (r.code !== 0) {
+    throw new Error(`openssl generate cert gagal (exit ${r.code}): ${(r.stderr || '').trim().slice(0, 300)}`);
+  }
+  try { fs.chmodSync(TLS_KEY, 0o600); } catch {}
+  try { fs.chmodSync(TLS_CERT, 0o644); } catch {}
+  runQuiet('chown', [`${OS_USER}:${OS_USER}`, TLS_CERT, TLS_KEY]);
+}
+
 function prepareHome() {
   ensureDirs();
   ensureOsUser();
+  ensureTlsCert();
+  // Jaring pengaman: cert snakeoil sistem tetap bisa dibaca bila yaml
+  // default dipakai lagi (mis. user mengedit kasmvnc.yaml manual).
+  if (runQuiet('getent', ['group', 'ssl-cert']).code === 0) {
+    runQuiet('usermod', ['-a', '-G', 'ssl-cert', OS_USER]);
+  }
   const xstartup = [
     '#!/bin/sh',
     '# desktop-project:managed-xstartup',
@@ -637,11 +674,16 @@ async function manageLoop() {
 
 function probeKasm() {
   return new Promise((resolve) => {
+    // WAJIB dengan kredensial sendiri: probe tanpa auth dihitung KasmVNC
+    // sebagai kegagalan BasicAuth dan setelah beberapa kali IP sumber
+    // (selalu 127.0.0.1 lewat front-proxy+wrapper) malah di-blacklist.
+    const auth = Buffer.from(`${settings.username}:${settings.password}`).toString('base64');
     const req = http.get({
-      host: '127.0.0.1', port: settings ? settings.internalPort : 16901, path: '/', timeout: 2000,
+      host: '127.0.0.1', port: settings.internalPort, path: '/', timeout: 2000,
+      headers: { Authorization: `Basic ${auth}` },
     }, (res) => {
       res.resume();
-      resolve(true); // respons HTTP apa pun (termasuk 401 BasicAuth) = server sudah naik
+      resolve(res.statusCode === 200); // 200 = KasmVNC naik dan kredensial benar
     });
     req.on('timeout', () => { req.destroy(); resolve(false); });
     req.on('error', () => resolve(false));
