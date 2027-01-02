@@ -21,7 +21,9 @@ Env: GATEWAY_HOST (default 0.0.0.0), GATEWAY_PORT (default 5055),
 Auth OpenCode diteruskan apa adanya (login Basic `opencode` di browser).
 """
 
+import base64
 import gzip
+import hashlib
 import http.client
 import re
 import io
@@ -166,13 +168,77 @@ REQ_DROP = {
 }
 RESP_DROP = {"connection", "keep-alive", "transfer-encoding"}
 
-OC_PATH_FIX_SCRIPT = (
-    b"<script>(function(){var p=location.pathname;"
+OC_PATH_FIX_JS = (
+    b"(function(){var p=location.pathname;"
     b"if(p==='/oc'||p==='/oc/'){history.replaceState(history.state,'','/'+location.search+location.hash);}"
     b"else if(p.indexOf('/oc/')===0){history.replaceState(history.state,'',p.slice(3)+location.search+location.hash);}"
-    b"})();</script>"
+    b"})();"
+)
+OC_PATH_FIX_SCRIPT = b"<script>" + OC_PATH_FIX_JS + b"</script>"
+OC_PATH_FIX_CSP_HASH = (
+    "'sha256-"
+    + base64.b64encode(hashlib.sha256(OC_PATH_FIX_JS).digest()).decode("ascii")
+    + "'"
 )
 _HEAD_TAG_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
+
+
+def _csp_allow_hash_policy(policy, hash_token):
+    parts = [p.strip() for p in policy.split(";") if p.strip()]
+    if not parts:
+        return policy
+    directives = []
+    idx_by_name = {}
+    for i, part in enumerate(parts):
+        tokens = part.split()
+        name = tokens[0].lower()
+        directives.append([tokens[0], tokens[1:]])
+        # Browser memakai kemunculan pertama bila direktif CSP terduplikasi.
+        if name not in idx_by_name:
+            idx_by_name[name] = i
+
+    if "script-src-elem" in idx_by_name:
+        target_idx = idx_by_name["script-src-elem"]
+        target_tokens = directives[target_idx][1]
+    elif "script-src" in idx_by_name:
+        target_idx = idx_by_name["script-src"]
+        target_tokens = directives[target_idx][1]
+    elif "default-src" in idx_by_name:
+        target_idx = None
+        target_tokens = list(directives[idx_by_name["default-src"]][1])
+    else:
+        return policy
+
+    lowered_tokens = [t.lower() for t in target_tokens]
+    if hash_token.lower() in lowered_tokens:
+        return policy
+    has_hash_or_nonce = any(
+        t.startswith("'nonce-")
+        or t.startswith("'sha256-")
+        or t.startswith("'sha384-")
+        or t.startswith("'sha512-")
+        for t in lowered_tokens
+    )
+    if "'unsafe-inline'" in lowered_tokens and not has_hash_or_nonce:
+        # Menambah hash akan menonaktifkan 'unsafe-inline' pada browser CSP2+.
+        return policy
+
+    cleaned = [t for t in target_tokens if t.lower() != "'none'"]
+    cleaned.append(hash_token)
+    if target_idx is not None:
+        directives[target_idx][1] = cleaned
+    else:
+        directives.append(["script-src", cleaned])
+
+    return "; ".join(
+        name if not vals else f"{name} {' '.join(vals)}"
+        for name, vals in directives
+    )
+
+
+def _allow_oc_path_fix_in_csp(header_value, hash_token=OC_PATH_FIX_CSP_HASH):
+    policies = header_value.split(",")
+    return ", ".join(_csp_allow_hash_policy(p, hash_token) for p in policies)
 
 
 def _inject_oc_path_fix(html_bytes):
@@ -438,11 +504,17 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         rewritten = _inject_oc_path_fix(raw_html)
                     if rewritten is not None:
+                        inject_csp = OC_PATH_FIX_SCRIPT in rewritten
                         self.send_response_only(resp.status, resp.reason)
                         for key, value in resp.getheaders():
                             lowered = key.lower()
                             if lowered in RESP_DROP or lowered in ("content-length", "content-encoding", "etag"):
                                 continue
+                            if inject_csp and lowered in (
+                                "content-security-policy",
+                                "content-security-policy-report-only",
+                            ):
+                                value = _allow_oc_path_fix_in_csp(value)
                             self.send_header(key, value)
                         self.send_header("Content-Length", str(len(rewritten)))
                         self.end_headers()
