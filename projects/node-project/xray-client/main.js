@@ -101,6 +101,16 @@ function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+function pidCmdlineIncludes(pid, needle) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return cmd.includes(needle);
+  } catch {
+    return false;
+  }
+}
+
 function portListening(port) {
   const hex = Number(port).toString(16).toUpperCase().padStart(4, '0');
   const suffix = `:${hex}`;
@@ -206,11 +216,14 @@ function loadSourceUri() {
 }
 
 function parseVless(uri) {
-  const m = String(uri).match(/^vless:\/\/([^@]+)@([^:/?#\s]+):(\d+)\??([^#\s]*)/);
+  const m = String(uri).match(/^vless:\/\/([^@]+)@(\[[^\]]+\]|[^:/?#\s]+):(\d+)\??([^#\s]*)/);
   if (!m) throw new Error('URI vless tidak valid (format vless://uuid@host:port?...)');
   const q = new URLSearchParams(m[4] || '');
   const dec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
-  const rawHost = dec(m[2]);
+  const decodedHost = dec(m[2]);
+  const rawHost = decodedHost.startsWith('[') && decodedHost.endsWith(']')
+    ? decodedHost.slice(1, -1)
+    : decodedHost;
   const placeholder = !rawHost || rawHost.startsWith('<') || /SERVER_IP_OR_DOMAIN/i.test(rawHost);
   const hostOverride = cfg('XRAY_CLIENT_HOST', '').trim();
   // Override host HANYA untuk placeholder: link dengan host asli
@@ -256,6 +269,7 @@ function buildConfig(parsed) {
 
   const stream = { network: parsed.type === 'tcp' ? 'tcp' : parsed.type };
   if (parsed.security === 'reality') {
+    if (!parsed.pbk) throw new Error('parameter pbk (publicKey) wajib diisi untuk security=reality');
     stream.security = 'reality';
     stream.realitySettings = {
       fingerprint: parsed.fp,
@@ -434,6 +448,8 @@ const state = {
   ocPid: 0,
   childDownSince: 0,
   lastDesiredActive: false,
+  consecutiveExits: 0,
+  exitRestartTimer: null,
 };
 
 // Toggle on/off dari dashboard, persisten di state.json (mode default
@@ -500,9 +516,18 @@ function writeConfigFile(configObj) {
   return cfgPath;
 }
 
+function clearExitRestartTimer() {
+  if (state.exitRestartTimer) {
+    clearTimeout(state.exitRestartTimer);
+    state.exitRestartTimer = null;
+  }
+}
+
 async function stopChild() {
+  clearExitRestartTimer();
   const child = state.child;
   if (!child) return;
+  child._intentionalStop = true;
   state.intentionalStop = true;
   const pid = state.childPid;
   try { child.kill('SIGTERM'); } catch {}
@@ -572,6 +597,8 @@ async function reconcileOnce(reason) {
 
   if (!enabled()) {
     if (state.child) await stopChild();
+    state.lastError = null;
+    state.consecutiveExits = 0;
     return;
   }
 
@@ -618,6 +645,7 @@ async function reconcileOnce(reason) {
   }
 
   if (state.child) await stopChild();
+  clearExitRestartTimer();
 
   const child = spawn(bin, ['run', '-c', cfgPath], {
     env: childEnv,
@@ -647,14 +675,23 @@ async function reconcileOnce(reason) {
   forward(child.stdout, 'xray: ');
   forward(child.stderr, 'xray: ');
 
+  const spawnedAtMs = Date.now();
   child.on('exit', (code, signal) => {
     if (state.child === child) {
       state.child = null;
       state.childPid = 0;
     }
-    if (shuttingDown || state.intentionalStop) return;
-    log(`proses xray berhenti (code=${code} signal=${signal || '-'}), mencoba lagi dalam 3s...`);
-    setTimeout(() => { void reconcile('child-exit'); }, 3000).unref?.();
+    if (shuttingDown || child._intentionalStop) return;
+    if (Date.now() - spawnedAtMs > 15000) state.consecutiveExits = 0;
+    const delayMs = Math.min(60000, 3000 * Math.pow(2, Math.min(state.consecutiveExits, 4)));
+    state.consecutiveExits += 1;
+    clearExitRestartTimer();
+    log(`proses xray berhenti (code=${code} signal=${signal || '-'}), mencoba lagi dalam ${Math.round(delayMs / 1000)}s...`);
+    state.exitRestartTimer = setTimeout(() => {
+      state.exitRestartTimer = null;
+      void reconcile('child-exit');
+    }, delayMs);
+    state.exitRestartTimer.unref?.();
   });
   child.on('error', (err) => log(`spawn xray error: ${err.message}`));
 
@@ -694,7 +731,7 @@ function ocPort() {
 
 function readOcPid() {
   const pid = readRawOcPid();
-  return pid > 0 && isPidAlive(pid) ? pid : 0;
+  return pid > 0 && isPidAlive(pid) && pidCmdlineIncludes(pid, 'opencode') ? pid : 0;
 }
 
 function readRawOcPid() {
@@ -721,7 +758,6 @@ function findListenerPid(port) {
     } catch {}
   }
   if (inodes.size === 0) return 0;
-  let fallback = 0;
   for (const name of fs.readdirSync('/proc')) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
@@ -732,14 +768,11 @@ function findListenerPid(port) {
         try { link = fs.readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
         const m = link.match(/^socket:\[(\d+)\]$/);
         if (!m || !inodes.has(m[1])) continue;
-        if (!fallback) fallback = pid;
-        let cmd = '';
-        try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch {}
-        if (cmd.includes('opencode')) return pid;
+        if (pidCmdlineIncludes(pid, 'opencode')) return pid;
       }
     } catch {}
   }
-  return fallback;
+  return 0;
 }
 
 function readEnviron(pid) {
@@ -856,7 +889,7 @@ async function reconcileOpencodeRouting(reason = 'watch') {
       const lp = findListenerPid(ocPort());
       if (lp) pid = lp;
     }
-    if (!pid && state.ocPid && isPidAlive(state.ocPid) && portListening(ocPort())) {
+    if (!pid && state.ocPid && isPidAlive(state.ocPid) && pidCmdlineIncludes(state.ocPid, 'opencode') && portListening(ocPort())) {
       pid = state.ocPid;
     }
     if (!pid) return;
@@ -952,7 +985,7 @@ async function reconcileOpencodeRouting(reason = 'watch') {
 
 function isAuthorized(req) {
   const token = authToken();
-  if (!token) return true;
+  if (!token) return process.env.ALLOW_NO_AUTH === '1';
   const header = req.headers.authorization || req.headers['x-access-token'] || '';
   const given = header.replace(/^Bearer\s+/i, '').trim();
   return Boolean(given) && timingSafeEq(given, token);
@@ -1022,7 +1055,7 @@ Pakai dari project lain: <code>HTTPS_PROXY=http://127.0.0.1:${httpPort()}</code>
 <script>
 const out=document.getElementById('out'), tok=document.getElementById('tok');
 try{ const saved=sessionStorage.getItem('xray-client-token'); if(saved) tok.value=saved; }catch(e){}
-tok.addEventListener('change',()=>{ try{ sessionStorage.setItem('xray-client-token', tok.value); }catch(e){} });
+tok.addEventListener('input',()=>{ try{ sessionStorage.setItem('xray-client-token', tok.value); }catch(e){} });
 function show(t){ out.textContent=t; }
 async function api(method,path,body){
   const r=await fetch(path,{method:method,headers:{'Authorization':'Bearer '+tok.value,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
@@ -1096,7 +1129,8 @@ function effectiveSummary() {
   } catch (err) {
     return { configured: false, reason: err.message, upstream: null, linkSource: src.from, linkMasked: null };
   }
-  const linkMasked = `vless://••••@${parsed.host}:${parsed.port}`;
+  const hostDisp = parsed.host.includes(':') ? `[${parsed.host}]` : parsed.host;
+  const linkMasked = `vless://••••@${hostDisp}:${parsed.port}`;
   if (parsed.placeholder) {
     return {
       configured: false,
@@ -1236,6 +1270,10 @@ async function startServer() {
           sendJson(res, 200, await statusPayload());
           return;
         }
+        if (process.env.XRAY_CLIENT_URI) {
+          sendJson(res, 409, { error: 'link dikunci env XRAY_CLIENT_URI pada proses ini — unset env dulu sebelum menyimpan link baru dari dashboard' });
+          return;
+        }
         if (!/^vless:\/\//i.test(uri)) {
           sendJson(res, 400, { error: 'link harus diawali vless://' });
           return;
@@ -1297,7 +1335,9 @@ async function startServer() {
   });
   log(`status HTTP listen http://127.0.0.1:${port}/ (bind loopback; rute publik /client-xray/ via front-proxy bila ROUTE=1 — endpoint status/toggle/link/reload butuh token, enabled=${enabled()})`);
   if (!authToken()) {
-    log('CATATAN: token HTTP kosong — di bawah manager, NEED_TOKEN=1 mengisinya dari SERVER_TOKEN.');
+    log(process.env.ALLOW_NO_AUTH === '1'
+      ? 'CATATAN: token HTTP kosong dan ALLOW_NO_AUTH=1 — endpoint terbuka.'
+      : 'PERINGATAN: token HTTP kosong — endpoint /status, /toggle, /link, /reload dikunci (set XRAY_CLIENT_TOKEN/SERVER_TOKEN atau ALLOW_NO_AUTH=1).');
   }
   if (!isLoopback(bindAddr())) {
     log(`PERINGATAN: inbound proxy bind ke ${bindAddr()} (bukan loopback)`);
@@ -1310,7 +1350,7 @@ async function startServer() {
   // gagal-bind tiap beberapa detik; kembalikan ke instance ber-proxy
   // kami (hanya tulis bila berbeda — diam agar tidak spam log).
   const pidfileGuard = setInterval(() => {
-    if (shuttingDown || !state.ocPid || !isPidAlive(state.ocPid)) return;
+    if (shuttingDown || !state.ocPid || !isPidAlive(state.ocPid) || !pidCmdlineIncludes(state.ocPid, 'opencode')) return;
     if (readRawOcPid() !== state.ocPid && portListening(ocPort())) {
       try { fs.writeFileSync(ocPidFilePath(), `${state.ocPid}\n`); } catch {}
     }
