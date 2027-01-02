@@ -57,6 +57,14 @@ npm run logs -- pingy          # lihat log proyek
   Inbound proxy wajib tetap loopback (bind non-loopback =
   open relay); config/link tersimpan hanya di
   `/data/xray-client/{config.json,settings.json}`, jangan commit.
+- Desktop grafis ditangani project `desktop` (KasmVNC + XFCE, rute
+  `/desktop/`, wrapper `:5059` → KasmVNC loopback `:16901`): XFCE dan
+  `.deb` KasmVNC dipasang on-demand ke container berjalan (cache/state di
+  `/data/desktop`), jangan dibakar ke `Dockerfile`. Klien KasmVNC
+  membangun URL websocket absolut (`/<path>`), jadi rute subpath wajib
+  membawa `?path=desktop/websockify` — wrapper yang menanamkannya saat
+  redirect dari `/desktop/` dan `/vnc.html`; jangan "perbaiki" dengan
+  mengubah front-proxy.
 - Backup DB OpenCode ke GitHub ditangani project `opencode-backup`
   (snapshot online berkala ke repo privat terpisah di clone
   `/data/opencode-backup`, **bukan** ke repo ini — repo ini di-reset-hard

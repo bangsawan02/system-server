@@ -231,6 +231,7 @@ system-server/
 | `PINGY_PORT` | `5056` | Port `pingy` (juga route `/pingy/` di front-proxy) |
 | `PINGY_TOKEN` | (kosong) | Token API Pingy (kosong = teruskan `SERVER_TOKEN`) |
 | `FRONT_PROXY_PORT` | (kosong) | Port publish `front-proxy` (kosong = ikuti env `PORT` platform, lalu 8000) |
+| `DESKTOP_PORT` | `5059` | Port wrapper KasmVNC+XFCE `projects/node-project/desktop` (route `/desktop/`; XFCE/KasmVNC dipasang on-demand, password/resolusi diatur runtime di `/data/desktop/settings.json`) |
 
 ## Troubleshooting
 

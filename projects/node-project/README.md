@@ -15,6 +15,7 @@ projects/node-project/
 ├── pingy/               # Host Tunnel (pengganti Pinggy, listen langsung di host ini) (:5056, ROUTE=1 -> /pingy/)
 ├── xray/                # Xray VLESS+REALITY (:443)
 ├── opencode-backup/     # Backup/restore otomatis DB OpenCode ke GitHub (:5057, ROUTE=1 -> /opencode-backup/)
+├── desktop/             # KasmVNC + XFCE di browser (:5059, ROUTE=1 -> /desktop/; install on-demand ke /data/desktop)
 └── xray-client/         # Klien Xray lokal: proxy HTTP/SOCKS loopback ke server xray (:5058 status loopback, proxy 127.0.0.1:18080/18082)
 ```
 
@@ -28,6 +29,7 @@ projects/node-project/
 | `pingy` | `npm start` (`node pingy.js --serve`) | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy`; tunnel publiknya host ini sendiri (`TUNNEL_PUBLIC_HOST`), bukan Pinggy eksternal |
 | `xray` | `npm start` (`sh run.sh`) | `443` | Config/key tetap persisten di `/data/xray` |
 | `opencode-backup` | `npm start` (`node backup.js serve`) | `5057` | Snapshot online `opencode.db` berkala → push ke repo GitHub privat terpisah (default `<owner>/opencode-backup`); restore lewat tombol di dashboard project ini (proses OpenCode berhenti sesaat lalu nyala lagi, container tidak restart). Lihat `opencode-backup/README.md` |
+| `desktop` | `npm start` (`node main.js serve`) | `5059` (wrapper, rute `/desktop/`) → KasmVNC internal `127.0.0.1:16901` | Desktop XFCE via KasmVNC: wrapper memasang XFCE + KasmVNC on-demand di container berjalan (tanpa build/restart container), password/resolusi diatur runtime di `/data/desktop/settings.json` atau halaman `/desktop/__settings`. Lihat `desktop/README.md` |
 | `xray-client` | `npm start` (`node main.js serve`) | `5058` (status/UI, rute `/client-xray/`) + proxy `18080`/`18082` | Klien Xray: HTTP/SOCKS proxy di `127.0.0.1` menuju server project `xray` (link dari `/data/xray/client.txt` atau input dashboard); request project lain bisa dilewatkan lewat sini (`HTTPS_PROXY=http://127.0.0.1:18080`). UI-nya (status, toggle on/off, input link) di `/client-xray/`, bind tetap loopback + endpoint mutasi butuh token. Lihat `xray-client/README.md` |
 
 ## Perintah npm (Restart / Kelola Mudah)

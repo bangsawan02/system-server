@@ -1,0 +1,13 @@
+# State runtime project ini hidup di /data/desktop (volume persisten),
+# BUKAN di folder project. Baris berikut hanya jaring pengaman supaya
+# settings.json (berisi password VNC) / home XFCE / cache .deb tidak
+# pernah ter-commit ke repo kode, apa pun DESKTOP_DIR yang dikonfigurasi.
+node_modules/
+*.log
+settings.json
+status.json
+kasmpasswd.fingerprint
+home/
+run/
+logs/
+downloads/

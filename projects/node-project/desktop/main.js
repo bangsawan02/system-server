@@ -1,0 +1,1023 @@
+#!/usr/bin/env node
+'use strict';
+
+/* ============================================================================
+ * desktop — KasmVNC + XFCE di rute /desktop (node-project)
+ *
+ * Wrapper Node.js zero-dependency yang:
+ *   1. Memasang XFCE + KasmVNC on-demand ke container yang SEDANG berjalan
+ *      (apt-get + .deb resmi KasmVNC) — hanya bila binary-nya belum ada,
+ *      tanpa build ulang image / restart container.
+ *   2. Menjalankan KasmVNC (Xvnc + websockify bawaan) sebagai user unix
+ *      `desktop` dengan HOME persisten di /data/desktop/home, sesi XFCE
+ *      lewat ~/.vnc/xstartup. KasmVNC bind HANYA loopback (127.0.0.1).
+ *   3. Menjadi proxy HTTP/WebSocket di PORT project (5059) menuju KasmVNC
+ *      internal, dan mengarahkan "/" ke klien KasmVNC dengan parameter
+ *      path=<prefix>/websockify agar WebSocket tetap lewat /desktop/
+ *      (klien KasmVNC membangun URL ws://host:port/<path> secara absolut;
+ *      tanpa parameter itu ia akan menembak /websockify di root dan 404
+ *      di front-proxy).
+ *
+ * "Sebisa mungkin tidak restart container":
+ *   - Folder ini ditemukan manager.js otomatis (hash per-proyek); rute
+ *     /desktop ditulis ke routes.json dan dibaca ulang front-proxy dari
+ *     mtime file — Dockerfile/entrypoint/front-proxy tidak perlu diubah.
+ *   - Semua state persisten (settings.json berisi password VNC, home XFCE,
+ *     cache .deb, log) hidup di DESKTOP_DIR (default /data/desktop),
+ *     BUKAN di repo/container layer.
+ *   - Password/resolusi/prefix/port internal bisa diubah runtime lewat
+ *     /__settings (butuh token); yang di-restart hanya proses KasmVNC
+ *     (anak wrapper ini), wrapper + proyek lain + OpenCode tetap hidup.
+ *   - Bila XFCE/KasmVNC mati di tengah jalan, wrapper me-restart-nya
+ *     sendiri dengan backoff — container tidak ikut restart.
+ *
+ * Perintah:
+ *   node main.js serve    Jalankan wrapper + KasmVNC/XFCE (default)
+ *   node main.js status   Tampilkan status dari wrapper yang berjalan
+ * ============================================================================ */
+
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+
+const PROJECT = 'desktop';
+const DESKTOP_DIR = process.env.DESKTOP_DIR || '/data/desktop';
+const HOME_DIR = path.join(DESKTOP_DIR, 'home');
+const VNC_DIR = path.join(HOME_DIR, '.vnc');
+const RUN_DIR = path.join(DESKTOP_DIR, 'run');
+const LOGS_DIR = path.join(DESKTOP_DIR, 'logs');
+const DOWNLOADS_DIR = path.join(DESKTOP_DIR, 'downloads');
+const SETTINGS_FILE = path.join(DESKTOP_DIR, 'settings.json');
+const STATUS_FILE = path.join(DESKTOP_DIR, 'status.json');
+const KASMPASSWD_FILE = path.join(HOME_DIR, '.kasmpasswd');
+const KASMPASSWD_FP_FILE = path.join(DESKTOP_DIR, 'kasmpasswd.fingerprint');
+const INSTALL_LOG = path.join(LOGS_DIR, 'install.log');
+const KASM_LOG = path.join(LOGS_DIR, 'kasmvncserver.log');
+const OS_USER = 'desktop'; // user unix pemilik sesi XFCE (terpisah dari user login VNC)
+const XFCE_PACKAGES = [
+  'xfce4-session', 'xfwm4', 'xfce4-panel', 'xfdesktop4', 'thunar',
+  'xfce4-terminal', 'xfce4-settings', 'xfce4-appfinder', 'mousepad',
+  'dbus-x11', 'x11-utils', 'xdg-utils',
+  'fonts-dejavu-core', 'fonts-liberation', 'xfonts-base',
+];
+const REQUIRED_BINS = [
+  ['kasmvncserver', '/usr/bin/kasmvncserver'],
+  ['Xkasmvnc', '/usr/bin/Xkasmvnc'],
+  ['startxfce4', '/usr/bin/startxfce4'],
+  ['xfce4-session', '/usr/bin/xfce4-session'],
+  ['dbus-launch', '/usr/bin/dbus-launch'],
+  ['xdpyinfo', '/usr/bin/xdpyinfo'],
+];
+const MAX_BODY = 1024 * 1024;
+
+const state = {
+  phase: 'starting', // starting | installing | ready | failed
+  step: '',
+  ready: false,
+  kasmChild: null,
+  kasmPid: 0,
+  kasmStartedAt: 0,
+  restarts: 0,
+  failCount: 0,
+  nextRetryAt: 0,
+  lastError: null,
+  shuttingDown: false,
+  starting: false,
+};
+let settings = null;
+let installTail = [];
+
+function nowIso() { return new Date().toISOString(); }
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+function sleepInterruptible(ms) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const tick = () => {
+      if (state.shuttingDown || Date.now() - start >= ms) return resolve();
+      setTimeout(tick, 200);
+    };
+    tick();
+  });
+}
+function log(msg) {
+  const line = `[desktop] ${msg}`;
+  try { process.stderr.write(line + '\n'); } catch {}
+}
+function sha256String(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
+function timingSafeEq(a, b) {
+  const ba = Buffer.from(String(a)); const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+function isPidAlive(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const idx = s.lastIndexOf(')');
+    if (s.slice(idx + 2, idx + 3) === 'Z') return false;
+    return true;
+  } catch { return false; }
+}
+function pidCmdlineIncludes(pid, needle) {
+  if (!isPidAlive(pid)) return false;
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(needle); } catch { return true; }
+}
+function ensureDirs() {
+  for (const d of [DESKTOP_DIR, HOME_DIR, VNC_DIR, RUN_DIR, LOGS_DIR, DOWNLOADS_DIR]) {
+    try { fs.mkdirSync(d, { recursive: true }); } catch {}
+  }
+}
+function writeAtomic(filePath, content, mode) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  if (mode) try { fs.chmodSync(tmp, mode); } catch {}
+  fs.renameSync(tmp, filePath);
+}
+function appendInstallLog(text) {
+  try { fs.appendFileSync(INSTALL_LOG, text); } catch {}
+  for (const line of String(text).split(/\r?\n/)) {
+    if (line.trim()) installTail.push(line);
+  }
+  if (installTail.length > 40) installTail = installTail.slice(-40);
+}
+
+// --- Settings (runtime, persisten di DESKTOP_DIR) ---------------------------
+
+function defaultSettings() {
+  return {
+    username: 'desktop', // user login KasmVNC (bukan user unix)
+    password: '',
+    width: 1280,
+    height: 800,
+    depth: 24,
+    display: 20,
+    internalPort: 16901,
+    publicPrefix: 'desktop',
+    autoInstall: true,
+    kasmVersion: '1.5.2',
+  };
+}
+
+function envSeedSettings() {
+  const seed = {};
+  const str = (k, key) => { if (process.env[k]) seed[key] = process.env[k]; };
+  const int = (k, key) => {
+    if (/^\d+$/.test(process.env[k] || '')) seed[key] = Number(process.env[k]);
+  };
+  str('DESKTOP_USERNAME', 'username');
+  str('DESKTOP_VNC_PASSWORD', 'password');
+  if (!seed.password) str('DESKTOP_PASSWORD', 'password');
+  int('DESKTOP_WIDTH', 'width');
+  int('DESKTOP_HEIGHT', 'height');
+  int('DESKTOP_DISPLAY', 'display');
+  int('DESKTOP_INTERNAL_PORT', 'internalPort');
+  str('DESKTOP_PUBLIC_PREFIX', 'publicPrefix');
+  str('DESKTOP_KASM_VERSION', 'kasmVersion');
+  if (process.env.DESKTOP_AUTO_INSTALL === '0') seed.autoInstall = false;
+  if (process.env.DESKTOP_AUTO_INSTALL === '1') seed.autoInstall = true;
+  return seed;
+}
+
+function sanitizeSettings(input, base) {
+  const out = { ...base };
+  const bad = (msg) => { throw new Error(msg); };
+  if (!input || typeof input !== 'object') bad('body harus JSON object');
+  if ('username' in input) {
+    const v = String(input.username || '');
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(v)) bad('username tidak valid (huruf kecil/angka/-/_ , diawali huruf/_)');
+    out.username = v;
+  }
+  if ('password' in input && input.password !== '' && input.password != null) {
+    const v = String(input.password);
+    if (v.length < 6 || v.length > 128 || /[\n\r\0]/.test(v)) bad('password minimal 6 karakter, tanpa baris baru');
+    out.password = v;
+  }
+  const intField = (k, min, max) => {
+    if (!(k in input)) return;
+    const v = Number(input[k]);
+    if (!Number.isInteger(v) || v < min || v > max) bad(`${k} harus bilangan ${min}..${max}`);
+    out[k] = v;
+  };
+  intField('width', 640, 3840);
+  intField('height', 480, 2160);
+  intField('display', 1, 99);
+  intField('internalPort', 1025, 65535);
+  if ('depth' in input) {
+    const v = Number(input.depth);
+    if (![16, 24, 32].includes(v)) bad('depth harus 16, 24, atau 32');
+    out.depth = v;
+  }
+  if ('publicPrefix' in input) {
+    const v = String(input.publicPrefix || '').replace(/^\/+|\/+$/g, '');
+    if (v && !/^[a-z0-9][a-z0-9/_-]*$/.test(v)) bad('publicPrefix tidak valid');
+    out.publicPrefix = v;
+  }
+  if ('autoInstall' in input) out.autoInstall = input.autoInstall === true;
+  if ('kasmVersion' in input) {
+    const v = String(input.kasmVersion || '');
+    if (!/^\d+\.\d+\.\d+$/.test(v)) bad('kasmVersion harus format x.y.z');
+    out.kasmVersion = v;
+  }
+  const wrapperPort = Number(process.env.PORT || 5059) || 5059;
+  if (out.internalPort === wrapperPort) bad('internalPort tidak boleh sama dengan PORT wrapper');
+  return out;
+}
+
+function loadSettings() {
+  ensureDirs();
+  let fromFile = {};
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) fromFile = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+  } catch (err) {
+    log(`settings.json tidak terbaca (${err.message}), pakai default`);
+  }
+  // Urutan: default < env (hanya benih awal) < file settings (menang runtime).
+  let merged = sanitizeSettings({ ...envSeedSettings(), ...fromFile }, defaultSettings());
+  if (!merged.password) {
+    merged.password = crypto.randomBytes(12).toString('base64').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 16);
+    log(`password VNC dibuat otomatis dan disimpan di ${SETTINGS_FILE} (mode 600)`);
+  }
+  settings = merged;
+  saveSettings();
+  return settings;
+}
+
+function saveSettings() {
+  writeAtomic(SETTINGS_FILE, JSON.stringify(settings, null, 2) + '\n', 0o600);
+}
+
+function publicSettings() {
+  const { password, ...rest } = settings;
+  return { ...rest, passwordSet: Boolean(password) };
+}
+
+function authToken() {
+  return process.env.DESKTOP_TOKEN || process.env.SERVER_TOKEN || '';
+}
+function isAuthorized(req) {
+  const token = authToken();
+  if (!token) return true; // pola sama seperti project lain; manager selalu mengisinya via NEED_TOKEN=1
+  const header = req.headers.authorization || req.headers['x-access-token'] || '';
+  const given = header.replace(/^Bearer\s+/i, '').trim();
+  return Boolean(given) && timingSafeEq(given, token);
+}
+
+// --- Menjalankan perintah (install/logging) ---------------------------------
+
+function runStreaming(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    log(`menjalankan: ${cmd} ${args.join(' ')}`);
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd || DESKTOP_DIR,
+      env: { ...process.env, ...(opts.env || {}) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const toLog = (chunk) => {
+      const text = chunk.toString();
+      appendInstallLog(text);
+      try { process.stderr.write(text); } catch {}
+    };
+    child.stdout.on('data', toLog);
+    child.stderr.on('data', toLog);
+    child.on('error', (err) => resolve({ code: -1, error: err.message }));
+    child.on('close', (code) => resolve({ code }));
+    if (opts.input) { try { child.stdin.end(opts.input); } catch {} } else {
+      try { child.stdin.end(); } catch {}
+    }
+    if (opts.timeoutMs) {
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, opts.timeoutMs);
+    }
+  });
+}
+
+function runQuiet(cmd, args, opts = {}) {
+  const res = spawnSync(cmd, args, {
+    cwd: opts.cwd || DESKTOP_DIR,
+    env: { ...process.env, ...(opts.env || {}) },
+    input: opts.input,
+    encoding: 'utf8',
+    timeout: opts.timeoutMs || 30000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return { code: res.status == null ? -1 : res.status, stdout: res.stdout || '', stderr: res.stderr || '', error: res.error ? res.error.message : '' };
+}
+
+function setPhase(phase, step) {
+  state.phase = phase;
+  if (step != null) state.step = step;
+  writeStatusFile();
+}
+
+function writeStatusFile() {
+  try {
+    writeAtomic(STATUS_FILE, JSON.stringify({
+      project: PROJECT,
+      phase: state.phase,
+      step: state.step || '',
+      ready: state.ready,
+      wrapperPid: process.pid,
+      kasmPid: state.kasmPid || null,
+      kasmStartedAt: state.kasmStartedAt ? new Date(state.kasmStartedAt).toISOString() : null,
+      restarts: state.restarts,
+      lastError: state.lastError,
+      display: settings ? settings.display : null,
+      internalPort: settings ? settings.internalPort : null,
+      wrapperPort: Number(process.env.PORT || 5059) || 5059,
+      username: settings ? settings.username : null,
+      resolution: settings ? `${settings.width}x${settings.height}x${settings.depth}` : null,
+      updatedAt: nowIso(),
+    }, null, 2) + '\n');
+  } catch {}
+}
+
+// --- Instalasi on-demand -----------------------------------------------------
+
+function missingBins() {
+  const missing = [];
+  for (const [name, p] of REQUIRED_BINS) {
+    try { fs.accessSync(p, fs.constants.X_OK); } catch { missing.push(name); }
+  }
+  return missing;
+}
+
+function distroCodename() {
+  try {
+    const m = fs.readFileSync('/etc/os-release', 'utf8').match(/^VERSION_CODENAME=(.+)$/m);
+    if (m) return m[1].trim().replace(/^"|"$/g, '');
+  } catch {}
+  return 'jammy';
+}
+
+async function ensurePackages() {
+  let missing = missingBins();
+  if (missing.length === 0) return;
+  if (!settings.autoInstall) {
+    throw new Error(`binary belum terpasang (${missing.join(', ')}) dan autoInstall=false. ` +
+      `Pasang manual (apt-get install ${XFCE_PACKAGES.join(' ')} + kasmvncserver .deb) atau set autoInstall=true lewat /__settings.`);
+  }
+  const kasmMissing = missing.includes('kasmvncserver') || missing.includes('Xkasmvnc');
+  appendInstallLog(`\n--- [${nowIso()}] install on-demand desktop: hilang ${missing.join(', ')} ---\n`);
+  setPhase('installing', 'apt-get update');
+  let r = await runStreaming('apt-get', ['update'], { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 });
+  if (r.code !== 0) throw new Error(`apt-get update gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+
+  const aptArgs = ['install', '-y', '--no-install-recommends', ...XFCE_PACKAGES];
+  if (kasmMissing) {
+    setPhase('installing', 'download KasmVNC');
+    const arch = process.arch === 'x64' ? 'amd64' : process.arch === 'arm64' ? 'arm64' : null;
+    if (!arch) throw new Error(`arsitektur tidak didukung untuk .deb KasmVNC: ${process.arch}`);
+    const known = ['jammy', 'focal', 'noble', 'resolute'];
+    let codename = distroCodename();
+    if (!known.includes(codename)) {
+      log(`codename ${codename} tidak ada .deb KasmVNC khusus, fallback ke jammy`);
+      codename = 'jammy';
+    }
+    const file = `kasmvncserver_ubuntu_${codename}_${settings.kasmVersion}_${arch}.deb`;
+    const debPath = path.join(DOWNLOADS_DIR, file);
+    if (!fs.existsSync(debPath)) {
+      const url = `https://github.com/kasmtech/KasmVNC/releases/download/v${settings.kasmVersion}/${file}`;
+      const tmp = `${debPath}.tmp${process.pid}`;
+      r = await runStreaming('curl', ['-fsSL', '--retry', '3', '-o', tmp, url], { timeoutMs: 300000 });
+      if (r.code !== 0) throw new Error(`download KasmVNC gagal (exit ${r.code}): ${url}`);
+      fs.renameSync(tmp, debPath);
+    }
+    aptArgs.push(debPath);
+  }
+  setPhase('installing', kasmMissing ? 'apt-get install XFCE + KasmVNC (sekali ini saja)' : 'apt-get install XFCE');
+  r = await runStreaming('apt-get', aptArgs, { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 1800000 });
+  if (r.code !== 0) throw new Error(`apt-get install gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+  missing = missingBins();
+  if (missing.length > 0) throw new Error(`install selesai tapi binary masih hilang: ${missing.join(', ')}`);
+  appendInstallLog(`--- [${nowIso()}] install on-demand selesai ---\n`);
+}
+
+// --- User unix + home XFCE ---------------------------------------------------
+
+function ensureOsUser() {
+  const chk = runQuiet('id', ['-u', OS_USER]);
+  if (chk.code !== 0) {
+    log(`membuat user unix ${OS_USER} (home ${HOME_DIR})`);
+    const r = runQuiet('useradd', ['--home-dir', HOME_DIR, '--shell', '/bin/bash', OS_USER]);
+    if (r.code !== 0 && runQuiet('id', ['-u', OS_USER]).code !== 0) {
+      throw new Error(`useradd ${OS_USER} gagal: ${(r.stderr || r.error || '').trim()}`);
+    }
+  }
+  runQuiet('chown', ['-R', `${OS_USER}:${OS_USER}`, HOME_DIR]);
+}
+
+function writeUserFile(filePath, content, mode, preserveCustom) {
+  if (preserveCustom && fs.existsSync(filePath)) {
+    const old = fs.readFileSync(filePath, 'utf8');
+    if (!old.includes('desktop-project:')) return false; // file hasil edit manual: hormati
+  }
+  writeAtomic(filePath, content, mode);
+  runQuiet('chown', [`${OS_USER}:${OS_USER}`, filePath]);
+  return true;
+}
+
+function ensureKasmpasswd() {
+  const fp = sha256String(`${settings.username}\n${settings.password}`);
+  const okFile = fs.existsSync(KASMPASSWD_FILE) && fs.readFileSync(KASMPASSWD_FILE, 'utf8').includes(settings.username + ':');
+  const okFp = (() => { try { return fs.readFileSync(KASMPASSWD_FP_FILE, 'utf8').trim() === fp; } catch { return false; } })();
+  if (okFile && okFp) return;
+  log(`(memperbarui) user KasmVNC '${settings.username}' di ${KASMPASSWD_FILE}`);
+  const args = ['-u', OS_USER, '--', 'env', `HOME=${HOME_DIR}`, '/usr/bin/kasmvncpasswd',
+    '-u', settings.username, '-w', KASMPASSWD_FILE];
+  const input = `${settings.password}\n${settings.password}\n`;
+  let r = runQuiet('runuser', args, { input });
+  if (r.code !== 0) {
+    // User lama dengan nama lain/file korup: mulai dari file baru berisi user ini saja.
+    try { fs.unlinkSync(KASMPASSWD_FILE); } catch {}
+    r = runQuiet('runuser', args, { input });
+  }
+  if (r.code !== 0) {
+    throw new Error(`kasmvncpasswd gagal (exit ${r.code}): ${(r.stderr || r.stdout || '').trim().slice(0, 300)}`);
+  }
+  runQuiet('chown', [`${OS_USER}:${OS_USER}`, KASMPASSWD_FILE]);
+  writeAtomic(KASMPASSWD_FP_FILE, fp + '\n', 0o600);
+}
+
+function generatedYaml() {
+  return [
+    '# desktop-project:generated — dihasilkan dari settings.json (/data/desktop) setiap start.',
+    '# Edit lewat halaman /desktop/__settings atau file settings.json, BUKAN file ini.',
+    'desktop:',
+    '  resolution:',
+    `    width: ${settings.width}`,
+    `    height: ${settings.height}`,
+    '  allow_resize: true',
+    `  pixel_depth: ${settings.depth}`,
+    '  gpu:',
+    '    hw3d: false',
+    'network:',
+    '  protocol: http',
+    '  interface: 127.0.0.1',
+    `  websocket_port: ${settings.internalPort}`,
+    '  use_ipv4: true',
+    '  use_ipv6: false',
+    '  ssl:',
+    '    require_ssl: false',
+    'user_session:',
+    '  idle_timeout: never',
+    'command_line:',
+    '  prompt: false',
+    'server:',
+    '  advanced:',
+    `    kasm_password_file: ${KASMPASSWD_FILE}`,
+    '',
+  ].join('\n');
+}
+
+function prepareHome() {
+  ensureDirs();
+  ensureOsUser();
+  const xstartup = [
+    '#!/bin/sh',
+    '# desktop-project:managed-xstartup',
+    'export XDG_SESSION_DESKTOP=xfce',
+    'export XDG_CURRENT_DESKTOP=XFCE',
+    'exec startxfce4',
+    '',
+  ].join('\n');
+  writeUserFile(path.join(VNC_DIR, 'xstartup'), xstartup, 0o755, true);
+  // Tandai DE sudah dipilih agar kasmvncserver tidak pernah prompt interaktif.
+  const marker = path.join(VNC_DIR, '.de-was-selected');
+  if (!fs.existsSync(marker)) { writeAtomic(marker, '', 0o644); runQuiet('chown', [`${OS_USER}:${OS_USER}`, marker]); }
+  writeUserFile(path.join(VNC_DIR, 'kasmvnc.yaml'), generatedYaml(), 0o644, false);
+  ensureKasmpasswd();
+}
+
+function cleanupStaleKasm() {
+  const pidFile = path.join(VNC_DIR, `${os.hostname()}:${settings.display}.pid`);
+  let pid = 0;
+  try { pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8'), 10) || 0; } catch {}
+  if (pid && pidCmdlineIncludes(pid, 'Xkasmvnc')) {
+    log(`membersihkan sisa Xvnc sesi lama (pid ${pid}, display :${settings.display})`);
+    runQuiet('runuser', ['-u', OS_USER, '--', 'env', `HOME=${HOME_DIR}`, '/usr/bin/kasmvncserver',
+      '-kill', `:${settings.display}`], { timeoutMs: 10000 });
+  }
+  if (!pid || !isPidAlive(pid)) {
+    for (const f of [pidFile, `/tmp/.X${settings.display}-lock`, `/tmp/.X11-unix/X${settings.display}`]) {
+      try { fs.unlinkSync(f); } catch {}
+    }
+  }
+}
+
+// --- Siklus hidup KasmVNC ----------------------------------------------------
+
+async function waitPidGone(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && isPidAlive(pid)) await sleep(150);
+  return !isPidAlive(pid);
+}
+
+async function stopKasm(reason) {
+  const child = state.kasmChild;
+  const pid = state.kasmPid;
+  state.kasmChild = null;
+  state.kasmPid = 0;
+  state.ready = false;
+  try { fs.unlinkSync(path.join(RUN_DIR, 'kasm.pid')); } catch {}
+  if (!child && !pid) return;
+  log(`menghentikan KasmVNC/XFCE (${reason || '-'})`);
+  runQuiet('runuser', ['-u', OS_USER, '--', 'env', `HOME=${HOME_DIR}`, '/usr/bin/kasmvncserver',
+    '-kill', `:${settings.display}`], { timeoutMs: 10000 });
+  if (pid) {
+    try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch {} }
+    if (!(await waitPidGone(pid, 5000))) {
+      try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch {} }
+      await waitPidGone(pid, 2000);
+    }
+  }
+  cleanupStaleKasm();
+  writeStatusFile();
+}
+
+async function startKasm() {
+  if (state.starting || state.kasmChild) return;
+  state.starting = true;
+  try {
+    // Install dulu: prepareHome() membutuhkan kasmvncpasswd (binary KasmVNC).
+    await ensurePackages();
+    setPhase('starting', 'menyiapkan user/home XFCE');
+    prepareHome();
+    cleanupStaleKasm();
+    setPhase('starting', `kasmvncserver :${settings.display} ${settings.width}x${settings.height}`);
+    let logFd = null;
+    try {
+      fs.mkdirSync(LOGS_DIR, { recursive: true });
+      logFd = fs.openSync(KASM_LOG, 'a', 0o640);
+      fs.writeSync(logFd, `\n--- [${nowIso()}] start kasmvncserver :${settings.display} ---\n`);
+    } catch {}
+    const args = ['-u', OS_USER, '--', 'env',
+      `HOME=${HOME_DIR}`, `USER=${OS_USER}`, `LOGNAME=${OS_USER}`,
+      'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      '/usr/bin/kasmvncserver', `:${settings.display}`, '-fg',
+      '-geometry', `${settings.width}x${settings.height}`,
+      '-depth', String(settings.depth),
+      '-websocketPort', String(settings.internalPort),
+      '-interface', '127.0.0.1', '-AcceptSetDesktopSize'];
+    log(`menjalankan: runuser ${args.join(' ')}`);
+    const child = spawn('runuser', args, {
+      cwd: HOME_DIR,
+      env: { ...process.env },
+      detached: true, // pgrp sendiri: stopKasm membunuhnya tanpa menyentuh wrapper
+      stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
+    });
+    if (logFd !== null) { try { fs.closeSync(logFd); } catch {} }
+    state.kasmChild = child;
+    state.kasmPid = child.pid || 0;
+    state.kasmStartedAt = Date.now();
+    try { writeAtomic(path.join(RUN_DIR, 'kasm.pid'), `${child.pid}\n`); } catch {}
+    child.on('exit', (code, signal) => {
+      if (state.kasmChild !== child) return;
+      state.kasmChild = null;
+      state.kasmPid = 0;
+      state.ready = false;
+      const uptime = Date.now() - state.kasmStartedAt;
+      state.failCount = uptime > 60000 ? 1 : (state.failCount || 0) + 1;
+      const backoffSec = Math.min(60, state.failCount * 5);
+      state.nextRetryAt = Date.now() + backoffSec * 1000;
+      state.lastError = `KasmVNC berhenti (code=${code} signal=${signal || '-'})`;
+      if (!state.shuttingDown) log(`${state.lastError}, coba lagi dalam ${backoffSec}d (container tidak restart)`);
+      writeStatusFile();
+    });
+    child.on('error', (err) => {
+      if (state.kasmChild !== child) return;
+      state.kasmChild = null;
+      state.kasmPid = 0;
+      state.lastError = err.message;
+      state.failCount = (state.failCount || 0) + 1;
+      state.nextRetryAt = Date.now() + 10000;
+      log(`error spawn KasmVNC: ${err.message}`);
+      writeStatusFile();
+    });
+    log(`KasmVNC/XFCE berjalan (runuser pid ${child.pid}, display :${settings.display}, internal 127.0.0.1:${settings.internalPort})`);
+    setPhase('starting', `menunggu KasmVNC :${settings.display} siap`);
+  } finally {
+    state.starting = false;
+  }
+}
+
+async function restartKasm(reason) {
+  await stopKasm(reason);
+  state.failCount = 0;
+  state.nextRetryAt = 0;
+  state.restarts += 1;
+  await startKasm();
+}
+
+async function manageLoop() {
+  while (!state.shuttingDown) {
+    try {
+      if (!state.kasmChild && !state.starting) {
+        if (state.nextRetryAt > Date.now()) {
+          await sleepInterruptible(Math.min(5000, state.nextRetryAt - Date.now()));
+          continue;
+        }
+        await startKasm();
+      }
+    } catch (err) {
+      state.lastError = err.message;
+      state.failCount = (state.failCount || 0) + 1;
+      const backoffSec = Math.min(60, state.failCount * 10);
+      state.nextRetryAt = Date.now() + backoffSec * 1000;
+      setPhase('failed', err.message.slice(0, 200));
+      log(`gagal menjalankan desktop: ${err.message} — retry dalam ${backoffSec}d`);
+    }
+    await sleepInterruptible(1000);
+  }
+}
+
+function probeKasm() {
+  return new Promise((resolve) => {
+    const req = http.get({
+      host: '127.0.0.1', port: settings ? settings.internalPort : 16901, path: '/', timeout: 2000,
+    }, (res) => {
+      res.resume();
+      resolve(true); // respons HTTP apa pun (termasuk 401 BasicAuth) = server sudah naik
+    });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
+  });
+}
+
+async function healthLoop() {
+  while (!state.shuttingDown) {
+    const up = state.kasmChild ? await probeKasm() : false;
+    if (up !== state.ready) {
+      state.ready = up;
+      if (up) {
+        state.failCount = 0;
+        state.lastError = null;
+        setPhase('ready', 'KasmVNC + XFCE siap');
+        log('KasmVNC siap');
+      } else if (state.kasmChild) {
+        setPhase('starting', 'menunggu KasmVNC siap');
+      }
+      writeStatusFile();
+    }
+    await sleepInterruptible(2000);
+  }
+}
+
+// --- HTTP wrapper: landing + proxy ke KasmVNC --------------------------------
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function statusPayload() {
+  return {
+    project: PROJECT,
+    phase: state.phase,
+    step: state.step || '',
+    ready: state.ready,
+    kasmRunning: Boolean(state.kasmChild),
+    kasmPid: state.kasmPid || null,
+    restarts: state.restarts,
+    lastError: state.lastError,
+    display: settings.display,
+    internalPort: settings.internalPort,
+    wrapperPort: Number(process.env.PORT || 5059) || 5059,
+    username: settings.username,
+    resolution: `${settings.width}x${settings.height}x${settings.depth}`,
+    publicPrefix: settings.publicPrefix,
+    installsLogTail: installTail.slice(-5),
+    time: nowIso(),
+  };
+}
+
+function landingHtml() {
+  const busy = state.phase === 'installing' || state.phase === 'starting';
+  const title = state.ready ? 'Desktop siap' : busy ? 'Menyiapkan desktop…' : 'Desktop belum siap';
+  return `<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+${state.ready ? '' : '<meta http-equiv="refresh" content="5">'}
+<title>Desktop — KasmVNC + XFCE</title><style>
+body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:640px;padding:0 1rem;color:#17212b}
+.card{border:1px solid #e2e8f0;border-radius:10px;padding:1rem 1.1rem;margin:1rem 0}
+code{background:#eef2f7;padding:1px 5px;border-radius:4px}
+pre{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;white-space:pre-wrap;overflow:auto;font-size:12px}
+button{padding:.5rem 1rem;border:0;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer}
+</style></head><body>
+<h1>${escHtml(title)}</h1>
+<div class="card">
+<p>Fase: <code>${escHtml(state.phase)}</code> — ${escHtml(state.step || '-')}</p>
+<p>Resolusi: <code>${escHtml(settings.width)}x${escHtml(settings.height)}</code> · user VNC: <code>${escHtml(settings.username)}</code></p>
+${state.lastError ? `<p style="color:#b91c1c">${escHtml(state.lastError)}</p>` : ''}
+${state.ready
+    ? '<p><button onclick="location.href=\'vnc.html?autoconnect=1&path=' + escHtml(settings.publicPrefix ? settings.publicPrefix + '/websockify' : 'websockify') + '\'">Buka Desktop XFCE</button></p>'
+    : '<p>Memasang XFCE + KasmVNC hanya dilakukan sekali di awal (butuh beberapa menit); halaman ini memuat ulang otomatis.</p>'}
+<p>Log install: <code>/data/desktop/logs/install.log</code> · gambaran umum: <a href="__status">__status</a></p>
+</div>
+</body></html>`;
+}
+
+const SETTINGS_HTML = `<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desktop — Pengaturan</title><style>
+body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:640px;padding:0 1rem;color:#17212b}
+.card{border:1px solid #e2e8f0;border-radius:10px;padding:1rem 1.1rem;margin:1rem 0}
+label{display:block;margin:.7rem 0 .2rem;font-weight:600}
+input[type=text],input[type=number],input[type=password]{padding:.45rem;border:1px solid #cbd5e1;border-radius:4px;width:100%;box-sizing:border-box}
+button{padding:.5rem 1rem;border:0;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;margin-top:1rem}
+button:disabled{opacity:.6;cursor:wait}
+pre{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;white-space:pre-wrap;overflow:auto}
+.hint{color:#64748b;font-size:13px}
+</style></head><body>
+<h1>Pengaturan Desktop (KasmVNC + XFCE)</h1>
+<div class="card">
+<label>Token SERVER_TOKEN / DESKTOP_TOKEN</label>
+<input type="password" id="tok" autocomplete="current-password">
+<p class="hint">Token hanya dipakai dari browser ini (sessionStorage) untuk memuat/menyimpan pengaturan. Menyimpan me-restart proses KasmVNC saja — container, OpenCode, dan proyek lain tidak ikut mati.</p>
+<label>User login VNC</label><input type="text" id="username">
+<label>Password VNC baru (kosongkan bila tidak diubah)</label><input type="password" id="password" autocomplete="new-password">
+<label>Lebar (640–3840)</label><input type="number" id="width">
+<label>Tinggi (480–2160)</label><input type="number" id="height">
+<label>Display X (1–99)</label><input type="number" id="display">
+<label>Port internal KasmVNC (loopback, 1025–65535)</label><input type="number" id="internalPort">
+<label>Prefix publik (mis. desktop)</label><input type="text" id="publicPrefix">
+<label><input type="checkbox" id="autoInstall"> Auto-install XFCE/KasmVNC bila binary hilang</label>
+<button id="loadBtn">Muat Pengaturan</button> <button id="saveBtn">Simpan + Restart KasmVNC</button>
+<pre id="out"></pre>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const out = t => { $('out').textContent = typeof t === 'string' ? t : JSON.stringify(t, null, 2); };
+const tok = () => { const v = $('tok').value.trim(); if (v) sessionStorage.setItem('desktop_token', v); return v || sessionStorage.getItem('desktop_token') || ''; };
+$('tok').value = sessionStorage.getItem('desktop_token') || '';
+async function req(method, body) {
+  const h = { 'Authorization': 'Bearer ' + tok() };
+  if (body) h['Content-Type'] = 'application/json';
+  const r = await fetch('__settings', { method, headers: h, body: body ? JSON.stringify(body) : undefined });
+  const t = await r.text();
+  if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + t);
+  return JSON.parse(t);
+}
+$('loadBtn').onclick = async () => {
+  try {
+    const j = await req('GET');
+    const s = j.settings;
+    for (const k of ['username','width','height','display','internalPort','publicPrefix']) $(k).value = s[k];
+    $('autoInstall').checked = !!s.autoInstall;
+    $('password').value = '';
+    out(s);
+  } catch (e) { out(String(e)); }
+};
+$('saveBtn').onclick = async () => {
+  $('saveBtn').disabled = true;
+  try {
+    const body = {
+      username: $('username').value.trim(), width: Number($('width').value),
+      height: Number($('height').value), display: Number($('display').value),
+      internalPort: Number($('internalPort').value), publicPrefix: $('publicPrefix').value.trim(),
+      autoInstall: $('autoInstall').checked,
+    };
+    const pw = $('password').value;
+    if (pw) body.password = pw;
+    out(await req('PUT', body));
+    $('password').value = '';
+  } catch (e) { out(String(e)); }
+  $('saveBtn').disabled = false;
+};
+</script>
+</body></html>`;
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new Error('body terlalu besar')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function stripPrefix(pathname) {
+  const prefix = settings.publicPrefix;
+  if (!prefix) return pathname;
+  const p = '/' + prefix;
+  if (pathname === p) return '/';
+  if (pathname.startsWith(p + '/')) return pathname.slice(p.length) || '/';
+  return pathname;
+}
+
+function kasmWebsocketPath() {
+  return settings.publicPrefix ? `${settings.publicPrefix}/websockify` : 'websockify';
+}
+
+function proxyToKasm(req, res, upstreamPath) {
+  const headers = { ...req.headers, host: `127.0.0.1:${settings.internalPort}` };
+  const upstream = http.request({
+    host: '127.0.0.1', port: settings.internalPort,
+    method: req.method, path: upstreamPath, headers,
+  }, (upRes) => {
+    res.writeHead(upRes.statusCode || 502, upRes.headers);
+    upRes.pipe(res);
+  });
+  upstream.on('error', (err) => {
+    if (res.headersSent) { res.destroy(); return; }
+    if (state.phase === 'installing' || state.phase === 'starting') {
+      res.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8', 'Retry-After': '5' });
+      res.end(landingHtml());
+    } else {
+      sendJson(res, 502, { error: `KasmVNC internal tidak terjangkau: ${err.message}` });
+    }
+  });
+  req.pipe(upstream);
+}
+
+function handleUpgrade(req, socket, head) {
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const p = stripPrefix(url.pathname);
+    if (p !== '/websockify' && !p.startsWith('/websockify/')) { socket.destroy(); return; }
+    const upstream = net.connect(settings.internalPort, '127.0.0.1', () => {
+      const lines = [`GET ${p}${url.search} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i]; const v = req.rawHeaders[i + 1];
+        lines.push(k.toLowerCase() === 'host' ? `Host: 127.0.0.1:${settings.internalPort}` : `${k}: ${v}`);
+      }
+      upstream.write(lines.join('\r\n') + '\r\n\r\n');
+      if (head && head.length) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+  } catch { socket.destroy(); }
+}
+
+async function handleHttp(req, res) {
+  const url = new URL(req.url || '/', 'http://localhost');
+  const rawPath = url.pathname || '/';
+  const p = stripPrefix(rawPath);
+
+  if (req.method === 'GET' && (p === '/__healthz' || p === '/healthz')) {
+    return sendJson(res, 200, { status: 'ok', phase: state.phase, ready: state.ready, project: PROJECT, time: nowIso() });
+  }
+  if (req.method === 'GET' && p === '/__status') {
+    return sendJson(res, 200, statusPayload());
+  }
+  if (p === '/__settings' && req.method === 'GET') {
+    // Navigasi browser (tanpa header token) mendapat halaman form;
+    // fetch/API dengan header Authorization mendapat JSON settings.
+    const hasAuthHeader = Boolean(req.headers.authorization || req.headers['x-access-token']);
+    if (!hasAuthHeader) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(SETTINGS_HTML);
+    }
+    if (!isAuthorized(req)) return sendJson(res, 401, { error: 'token tidak valid / tidak diberikan' });
+    return sendJson(res, 200, { settings: publicSettings() });
+  }
+  if (p === '/__settings' && (req.method === 'PUT' || req.method === 'POST')) {
+    if (!isAuthorized(req)) return sendJson(res, 401, { error: 'token tidak valid / tidak diberikan' });
+    let body;
+    try { body = JSON.parse(await readBody(req) || '{}'); } catch (err) {
+      return sendJson(res, 400, { error: `JSON tidak valid: ${err.message}` });
+    }
+    try {
+      settings = sanitizeSettings(body, settings);
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+    saveSettings();
+    log('settings disimpan lewat API — me-restart KasmVNC saja');
+    const applied = { settings: publicSettings() };
+    if (state.kasmChild || state.phase === 'ready') {
+      await restartKasm('settings berubah');
+      applied.restartedKasm = true;
+    } else {
+      applied.restartedKasm = false;
+      applied.note = 'KasmVNC sedang tidak jalan; settings dipakai pada start berikutnya';
+    }
+    return sendJson(res, 200, applied);
+  }
+  if (p === '/__settings') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(SETTINGS_HTML);
+  }
+  if (req.method === 'POST' && p === '/__restart') {
+    if (!isAuthorized(req)) return sendJson(res, 401, { error: 'token tidak valid / tidak diberikan' });
+    await restartKasm('manual via /__restart');
+    return sendJson(res, 200, statusPayload());
+  }
+
+  if (req.method === 'GET' && p === '/') {
+    if (!state.ready) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(landingHtml());
+    }
+    res.writeHead(302, {
+      Location: `vnc.html?autoconnect=1&path=${encodeURIComponent(kasmWebsocketPath())}`,
+      'Content-Length': '0',
+    });
+    return res.end();
+  }
+
+  if (req.method === 'GET' && (p === '/vnc.html' || p === '/screen.html') && !url.searchParams.has('path')) {
+    // Klien KasmVNC hanya benar di balik /desktop bila path=.../websockify ada.
+    const q = new URLSearchParams(url.search);
+    q.delete('password'); // jangan memantul password lewat URL redirect berkali-kali
+    q.set('path', kasmWebsocketPath());
+    if (!q.has('autoconnect') && p === '/vnc.html') q.set('autoconnect', '1');
+    const file = p.slice(1);
+    res.writeHead(302, { Location: `${file}?${q.toString()}`, 'Content-Length': '0' });
+    return res.end();
+  }
+
+  return proxyToKasm(req, res, p + url.search);
+}
+
+async function serve() {
+  loadSettings();
+  ensureDirs();
+  const port = Number(process.env.PORT || 5059) || 5059;
+  if (settings.internalPort === port) throw new Error('internalPort sama dengan PORT wrapper');
+  if (!authToken()) {
+    log('PERINGATAN: token auth kosong — endpoint __settings/__restart terbuka. Lewat manager NEED_TOKEN=1 mengisinya dari SERVER_TOKEN.');
+  }
+  const server = http.createServer((req, res) => {
+    handleHttp(req, res).catch((err) => {
+      log(`error HTTP: ${err.stack || err.message}`);
+      if (!res.headersSent) sendJson(res, 500, { error: String(err.message || err) });
+      else res.destroy();
+    });
+  });
+  server.on('upgrade', handleUpgrade);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
+  });
+  log(`wrapper listen 127.0.0.1:${port} (rute publik /${settings.publicPrefix || ''}) -> KasmVNC 127.0.0.1:${settings.internalPort}, settings ${SETTINGS_FILE}`);
+  writeStatusFile();
+  setPhase('starting', 'wrapper siap, menyiapkan KasmVNC/XFCE');
+
+  const shutdown = async (sig) => {
+    if (state.shuttingDown) return;
+    state.shuttingDown = true;
+    log(`menerima ${sig}, menghentikan KasmVNC/XFCE ...`);
+    try { server.close(); } catch {}
+    try { await stopKasm('shutdown'); } catch {}
+    writeStatusFile();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+  process.on('SIGINT', () => { void shutdown('SIGINT'); });
+
+  void manageLoop();
+  void healthLoop();
+}
+
+async function cmdStatus() {
+  const port = Number(process.env.PORT || 5059) || 5059;
+  try {
+    const body = await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/__status', timeout: 3000 }, (res) => {
+        let data = '';
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve(data));
+      });
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    });
+    console.log(body);
+    return;
+  } catch {}
+  try {
+    console.log(fs.readFileSync(STATUS_FILE, 'utf8'));
+  } catch {
+    console.error(`[desktop] wrapper tidak menjawab di 127.0.0.1:${port} dan ${STATUS_FILE} tidak ada`);
+    process.exit(1);
+  }
+}
+
+async function main() {
+  const cmd = process.argv[2] || 'serve';
+  if (cmd === 'serve' || cmd === 'start') return serve();
+  if (cmd === 'status') return cmdStatus();
+  console.error(`Perintah tidak dikenal: ${cmd}\nPakai: serve | status`);
+  process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(`[desktop] FATAL: ${err && err.stack ? err.stack : err}`);
+  process.exit(1);
+});

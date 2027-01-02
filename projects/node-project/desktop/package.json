@@ -1,0 +1,14 @@
+{
+  "name": "desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "KasmVNC + XFCE di rute /desktop: wrapper Node.js memasang XFCE/KasmVNC on-demand ke container yang berjalan dan mem-proxy HTTP/WebSocket loopback, tanpa restart container",
+  "main": "main.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node main.js serve",
+    "status": "node main.js status"
+  }
+}
