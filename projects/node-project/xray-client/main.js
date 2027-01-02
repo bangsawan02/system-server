@@ -182,7 +182,13 @@ function authToken() {
 
 function loadSourceUri() {
   const override = cfg('XRAY_CLIENT_URI', '').trim();
-  if (override) return { uri: override, from: 'XRAY_CLIENT_URI (env/settings)' };
+  if (override) {
+    return {
+      uri: override,
+      from: 'XRAY_CLIENT_URI (env/settings)',
+      via: process.env.XRAY_CLIENT_URI ? 'env' : 'settings',
+    };
+  }
   const p = sourcePath();
   let text = '';
   try {
@@ -196,7 +202,7 @@ function loadSourceUri() {
     if (m2) return { error: `skema ${m2[1]}:// tidak didukung (project ini hanya membaca vless:// dari project xray server)` };
     return { error: `tidak ada URI vless:// di ${p}` };
   }
-  return { uri: m[0], from: p };
+  return { uri: m[0], from: p, via: 'file' };
 }
 
 function parseVless(uri) {
@@ -385,6 +391,15 @@ function osArchAsset() {
   }
 }
 
+function xrayEnv(bin) {
+  const env = { ...process.env };
+  const binDir = path.dirname(bin);
+  if (fs.existsSync(path.join(binDir, 'geoip.dat'))) {
+    env.XRAY_LOCATION_ASSET = binDir;
+  }
+  return env;
+}
+
 let _binaryVersion;
 async function binaryVersion(bin) {
   if (_binaryVersion !== undefined) return _binaryVersion;
@@ -411,6 +426,50 @@ const state = {
   upstream: null,
   bindWarningLogged: false,
 };
+
+// Toggle on/off dari dashboard, persisten di state.json (mode default
+// awal dari XRAY_CLIENT_ENABLED bila state.json belum ada).
+let _enabled;
+function enabled() {
+  if (_enabled !== undefined) return _enabled;
+  let saved = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(path.join(clientDir(), 'state.json'), 'utf8'));
+  } catch {}
+  _enabled = saved && typeof saved.enabled === 'boolean'
+    ? saved.enabled
+    : cfg('XRAY_CLIENT_ENABLED', '1') !== '0';
+  return _enabled;
+}
+
+function setEnabled(v) {
+  _enabled = Boolean(v);
+  try {
+    const dir = clientDir();
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const p = path.join(dir, 'state.json');
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ enabled: _enabled, updatedAt: nowIso() }, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, p);
+  } catch (err) {
+    log(`gagal menyimpan state toggle: ${err.message}`);
+  }
+}
+
+function writeSettings(obj) {
+  const dir = clientDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const p = path.join(dir, 'settings.json');
+  const tmp = `${p}.${process.pid}.tmp`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, `${JSON.stringify(obj, null, 2)}\n`);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, p);
+  try { fs.chmodSync(p, 0o600); } catch {}
+}
 
 let reconciling = false;
 let reconcilePending = false;
@@ -500,6 +559,12 @@ async function reconcileOnce(reason) {
 
   state.notConfigured = null;
   state._lastNotCfgLog = null;
+  state.upstream = publicSummary(parsed, src.from);
+
+  if (!enabled()) {
+    if (state.child) await stopChild();
+    return;
+  }
 
   const bind = bindAddr();
   if (!isLoopback(bind) && !state.bindWarningLogged) {
@@ -534,11 +599,7 @@ async function reconcileOnce(reason) {
   }
 
   const cfgPath = writeConfigFile(configObj);
-  const binDir = path.dirname(bin);
-  const childEnv = { ...process.env };
-  if (fs.existsSync(path.join(binDir, 'geoip.dat'))) {
-    childEnv.XRAY_LOCATION_ASSET = binDir;
-  }
+  const childEnv = xrayEnv(bin);
 
   const test = await execAsync(bin, ['run', '-test', '-c', cfgPath], { env: childEnv, timeoutMs: 20000 });
   if (test.code !== 0) {
@@ -621,37 +682,183 @@ const INDEX_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Xray Client (proxy lokal)</title>
 <style>
-body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:720px;padding:0 1rem;color:#17212b}
-code{background:#eef2f7;padding:1px 5px;border-radius:4px}
-button{padding:.5rem 1rem;border:0;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;margin-right:.5rem}
-input{padding:.45rem;border:1px solid #cbd5e1;border-radius:6px;min-width:280px}
+body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:760px;padding:0 1rem;color:#17212b}
+code{background:#eef2f7;padding:1px 5px;border-radius:4px;word-break:break-all}
+button{padding:.5rem 1rem;border:0;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;margin-right:.5rem;margin-top:.4rem}
+button.danger{background:#b91c1c}
+button:disabled{opacity:.6;cursor:wait}
+input[type=password],input[type=text]{padding:.5rem;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box}
+#tok{min-width:280px}
+#linkInput{width:100%;margin-top:.3rem;font-family:ui-monospace,monospace;font-size:13px}
 pre{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;white-space:pre-wrap;overflow:auto}
+.card{border:1px solid #e2e8f0;border-radius:10px;padding:1rem 1.1rem;margin:1rem 0}
+table{width:100%;border-collapse:collapse}
+td,th{text-align:left;padding:.3rem .4rem;vertical-align:top}
+th{color:#475569;font-weight:600;width:150px}
+.badge{display:inline-block;padding:.1rem .5rem;border-radius:999px;font-size:12px;background:#e2e8f0}
+.badge.on{background:#dcfce7;color:#166534}
+.badge.off{background:#fee2e2;color:#991b1b}
+.switch{position:relative;display:inline-block;width:56px;height:30px;vertical-align:middle}
+.switch input{opacity:0;width:0;height:0}
+.slider{position:absolute;inset:0;background:#cbd5e1;border-radius:999px;transition:.2s;cursor:pointer}
+.slider:before{content:"";position:absolute;width:24px;height:24px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.switch input:checked + .slider{background:#16a34a}
+.switch input:checked + .slider:before{transform:translateX(26px)}
+.warn{background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:.6rem .9rem}
 </style></head><body>
 <h1>Xray Client — proxy lokal ke server Xray</h1>
-<p>HTTP proxy <code>127.0.0.1:${18080}</code> &middot; SOCKS <code>127.0.0.1:18082</code>
-(port mengikuti XRAY_CLIENT_HTTP_PORT/SOCKS_PORT). Pakai dari project lain:
-<code>HTTPS_PROXY=http://127.0.0.1:18080</code>.</p>
-<label>Token (bila SERVER_TOKEN diatur)<br><input id="tok" type="password"></label>
-<p><button id="btnStatus">Muat status</button><button id="btnReload">Muat ulang dari client.txt</button></p>
-<pre id="out">Belum ada output.</pre>
+<p>HTTP proxy <code>127.0.0.1:${httpPort()}</code> &middot; SOCKS <code>127.0.0.1:${socksPort()}</code>.
+Pakai dari project lain: <code>HTTPS_PROXY=http://127.0.0.1:${httpPort()}</code>.</p>
+<p class="warn">Halaman ini lewat rute publik <code>/client-xray/</code> — semua aksi di bawah butuh token. Token hanya dipakai browser tab ini (sessionStorage), tidak pernah tersimpan di server.</p>
+<label>Token<br><input id="tok" type="password" autocomplete="current-password"></label>
+<div class="card">
+<h2 style="margin-top:0">Status</h2>
+<table>
+<tr><th>Client</th><td><label class="switch"><input id="enabledToggle" type="checkbox"><span class="slider"></span></label> <span id="fEnabled" class="badge">…</span></td></tr>
+<tr><th>Proses xray</th><td id="fProc">…</td></tr>
+<tr><th>Upstream</th><td id="fUpstream">…</td></tr>
+<tr><th>Link aktif</th><td id="fLink">…</td></tr>
+<tr><th>Inbound</th><td id="fInbound">…</td></tr>
+<tr><th>Binary</th><td id="fBinary">…</td></tr>
+<tr><th>Error</th><td id="fError">…</td></tr>
+</table>
+<p><button id="btnStatus">Muat status</button><button id="btnReload">Muat ulang config</button></p>
+</div>
+<div class="card">
+<h2 style="margin-top:0">Link Xray (vless://…)</h2>
+<p>Link disimpan di <code>/data/xray-client/settings.json</code> (mode 600, bukan repo) dan menang atas <code>/data/xray/client.txt</code>. Link divalidasi dulu (<code>xray run -test</code>) — yang buruk tidak disimpan dan tidak mengganggu proses yang sedang jalan. Mengosongkan/menghapus link mengembalikan sumber ke <code>client.txt</code>.</p>
+<input id="linkInput" type="text" placeholder="vless://uuid@host:port?encryption=none&amp;flow=xtls-rprx-vision&amp;security=reality&amp;sni=…&amp;fp=chrome&amp;pbk=…&amp;sid=…&amp;type=tcp" autocomplete="off" spellcheck="false">
+<button id="btnSaveLink">Simpan link</button>
+<button id="btnClearLink" class="danger">Hapus link tersimpan</button>
+</div>
+<pre id="out">Belum ada output. Isi token lalu klik Muat status.</pre>
 <script>
 const out=document.getElementById('out'), tok=document.getElementById('tok');
-async function call(m,p){ const r=await fetch(p,{method:m,headers:{'Authorization':'Bearer '+tok.value}}); return r.status+' '+await r.text(); }
-async function busy(b,f){ b.disabled=true; try{ out.textContent=await f(); }catch(e){ out.textContent='Gagal: '+e.message; } b.disabled=false; }
-document.getElementById('btnStatus').onclick=(e)=>busy(e.target,()=>call('GET','status'));
-document.getElementById('btnReload').onclick=(e)=>busy(e.target,()=>call('POST','reload'));
+try{ const saved=sessionStorage.getItem('xray-client-token'); if(saved) tok.value=saved; }catch(e){}
+tok.addEventListener('change',()=>{ try{ sessionStorage.setItem('xray-client-token', tok.value); }catch(e){} });
+function show(t){ out.textContent=t; }
+async function api(method,path,body){
+  const r=await fetch(path,{method:method,headers:{'Authorization':'Bearer '+tok.value,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+  const text=await r.text();
+  let json=null; try{ json=JSON.parse(text); }catch(e){}
+  return {status:r.status, ok:r.ok, text:text, json:json};
+}
+async function busy(btn,fn){ btn.disabled=true; try{ return await fn(); }catch(e){ show('Gagal: '+e.message); return null; } finally{ btn.disabled=false; } }
+function render(j){
+  if(!j){ return; }
+  const up=j.upstream||{};
+  document.getElementById('enabledToggle').checked=!!j.enabled;
+  const eb=document.getElementById('fEnabled');
+  eb.textContent=j.enabled?'AKTIF':'NONAKTIF';
+  eb.className='badge '+(j.enabled?'on':'off');
+  document.getElementById('fProc').textContent=j.child&&j.child.running
+    ? 'jalan (pid '+j.child.pid+', start '+j.child.startedAt+', restart '+j.child.restarts+'×)'
+    : (j.enabled?'berhenti / belum terkonfigurasi':'dimatikan via toggle');
+  document.getElementById('fUpstream').textContent=j.configured
+    ? (up.host+':'+up.port+' · '+up.security+'/'+up.type+' · sni '+up.sni)
+    : 'belum terkonfigurasi — '+(j.notConfiguredReason||'-');
+  document.getElementById('fLink').textContent=(j.linkMasked||'-')+' · sumber: '+(j.linkSource||'-');
+  document.getElementById('fInbound').textContent=(j.inbounds||[]).map(function(i){ return i.protocol+' '+i.bind+':'+i.port+' '+(i.listening?'listen':'tidak listen'); }).join(' · ');
+  document.getElementById('fBinary').textContent=(j.binaryVersion||j.binary||'-');
+  document.getElementById('fError').textContent=j.lastError||'-';
+  show(JSON.stringify(j,null,2));
+}
+async function refresh(btn){
+  const r=await busy(btn||document.getElementById('btnStatus'),async()=>api('GET','status'));
+  if(!r) return;
+  if(!r.ok){ show('HTTP '+r.status+'\\n'+r.text); return; }
+  render(r.json);
+}
+document.getElementById('btnStatus').onclick=(e)=>refresh(e.target);
+document.getElementById('btnReload').onclick=async(e)=>{
+  const r=await busy(e.target,async()=>api('POST','reload'));
+  if(r){ if(r.ok) render(r.json); else show('HTTP '+r.status+'\\n'+r.text); }
+};
+document.getElementById('enabledToggle').addEventListener('change',async(e)=>{
+  const on=e.target.checked;
+  if(!on && !confirm('Matikan xray client? Proxy lokal 127.0.0.1 berhenti; project lain tidak bisa lewat proxy sampai dinyalakan lagi.')){ e.target.checked=true; return; }
+  const r=await busy(e.target,async()=>api('POST','toggle',{enabled:on}));
+  if(r){ if(r.ok) render(r.json); else { show('HTTP '+r.status+'\\n'+r.text); refresh(e.target); } }
+});
+document.getElementById('btnSaveLink').onclick=async(e)=>{
+  const uri=document.getElementById('linkInput').value.trim();
+  if(!uri){ show('Isi link vless:// dulu.'); return; }
+  if(!confirm('Simpan link xray ini? Link divalidasi, lalu proses xray restart ke upstream baru.')) return;
+  const r=await busy(e.target,async()=>api('POST','link',{uri:uri}));
+  document.getElementById('linkInput').value='';
+  if(r){ if(r.ok) render(r.json); else show('HTTP '+r.status+'\\n'+r.text); }
+};
+document.getElementById('btnClearLink').onclick=async(e)=>{
+  if(!confirm('Hapus link tersimpan dari settings? Client kembali memakai /data/xray/client.txt.')) return;
+  const r=await busy(e.target,async()=>api('POST','link',{uri:''}));
+  if(r){ if(r.ok) render(r.json); else show('HTTP '+r.status+'\\n'+r.text); }
+};
 </script>
 </body></html>`;
 
+// Ringkasan efektif dari sumber saat ini TANPA nilai rahasia
+// (tidak pernah memuat uuid/pbk/sid), untuk status/UI.
+function effectiveSummary() {
+  const src = loadSourceUri();
+  if (src.error) {
+    return { configured: false, reason: src.error, upstream: null, linkSource: null, linkMasked: null };
+  }
+  let parsed;
+  try {
+    parsed = parseVless(src.uri);
+  } catch (err) {
+    return { configured: false, reason: err.message, upstream: null, linkSource: src.from, linkMasked: null };
+  }
+  const linkMasked = `vless://••••@${parsed.host}:${parsed.port}`;
+  if (parsed.placeholder) {
+    return {
+      configured: false,
+      reason: `host upstream masih placeholder (${parsed.rawHost}) — ganti dengan IP/domain server di link, atau set XRAY_CLIENT_HOST`,
+      upstream: publicSummary(parsed, src.from),
+      linkSource: src.from,
+      linkMasked,
+    };
+  }
+  return {
+    configured: true,
+    reason: null,
+    upstream: publicSummary(parsed, src.from),
+    linkSource: src.via === 'settings' ? 'settings.json (link dari dashboard)'
+      : src.via === 'env' ? 'env XRAY_CLIENT_URI'
+        : src.from,
+    linkMasked,
+  };
+}
+
+function readBodyJson(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (d) => {
+      data += d;
+      if (data.length > 65536) { req.destroy(); reject(new Error('body terlalu besar')); }
+    });
+    req.on('end', () => {
+      if (!data.trim()) { resolve({}); return; }
+      try { resolve(JSON.parse(data)); } catch { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
+
 async function statusPayload() {
+  const sum = effectiveSummary();
+  const bin = state.binary || findBinary();
   return {
     project: PROJECT,
-    configured: !state.notConfigured,
-    notConfiguredReason: state.notConfigured,
-    upstream: state.upstream,
+    enabled: enabled(),
+    configured: sum.configured,
+    notConfiguredReason: sum.reason,
+    upstream: state.upstream || sum.upstream,
+    linkSource: sum.linkSource,
+    linkMasked: sum.linkMasked,
     inbounds: inboundStatus(),
-    binary: state.binary,
-    binaryVersion: state.binary ? await binaryVersion(state.binary) : null,
+    binary: bin,
+    binaryVersion: bin ? await binaryVersion(bin) : null,
     child: {
       running: Boolean(state.child && state.childPid && isPidAlive(state.childPid)),
       pid: state.childPid || null,
@@ -697,6 +904,86 @@ async function startServer() {
         sendJson(res, 200, await statusPayload());
         return;
       }
+      if (req.method === 'POST' && p === '/toggle') {
+        const body = await readBodyJson(req);
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'field "enabled" (boolean) wajib diisi' });
+          return;
+        }
+        setEnabled(body.enabled);
+        log(`toggle dashboard: client ${body.enabled ? 'DIAKTIFKAN' : 'DIMATIKAN'}`);
+        await reconcile('toggle');
+        sendJson(res, 200, await statusPayload());
+        return;
+      }
+      if (req.method === 'POST' && p === '/link') {
+        const body = await readBodyJson(req);
+        if (typeof body.uri !== 'string') {
+          sendJson(res, 400, { error: 'field "uri" (string vless://...) wajib diisi; kosongkan untuk menghapus link tersimpan' });
+          return;
+        }
+        const uri = body.uri.trim();
+        const settings = loadSettings();
+        if (!uri) {
+          if (process.env.XRAY_CLIENT_URI) {
+            sendJson(res, 409, { error: 'link dikunci env XRAY_CLIENT_URI pada proses ini — unset env dulu untuk kembali ke client.txt' });
+            return;
+          }
+          delete settings.XRAY_CLIENT_URI;
+          writeSettings(settings);
+          log('link tersimpan dihapus via dashboard — kembali ke client.txt');
+          await reconcile('link-clear');
+          sendJson(res, 200, await statusPayload());
+          return;
+        }
+        if (!/^vless:\/\//i.test(uri)) {
+          sendJson(res, 400, { error: 'link harus diawali vless://' });
+          return;
+        }
+        let parsed;
+        try {
+          parsed = parseVless(uri);
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
+        if (parsed.placeholder) {
+          sendJson(res, 400, { error: `host masih placeholder (${parsed.rawHost}) — isi IP/domain server asli di link, atau set XRAY_CLIENT_HOST dulu` });
+          return;
+        }
+        let bin;
+        try {
+          bin = await ensureBinary();
+        } catch (err) {
+          sendJson(res, 502, { error: `binary xray tidak tersedia: ${err.message}` });
+          return;
+        }
+        let candObj;
+        try {
+          candObj = buildConfig(parsed);
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
+        // Validasi dulu dengan xray run -test pada config kandidat;
+        // link buruk tidak pernah disimpan dan tidak mengganggu proses jalan.
+        const tmpCfg = path.join(clientDir(), `.linktest-${process.pid}.json`);
+        fs.mkdirSync(clientDir(), { recursive: true, mode: 0o700 });
+        const fd = fs.openSync(tmpCfg, 'w', 0o600);
+        try { fs.writeSync(fd, `${JSON.stringify(candObj, null, 2)}\n`); } finally { fs.closeSync(fd); }
+        const test = await execAsync(bin, ['run', '-test', '-c', tmpCfg], { env: xrayEnv(bin), timeoutMs: 20000 });
+        try { fs.unlinkSync(tmpCfg); } catch {}
+        if (test.code !== 0) {
+          sendJson(res, 400, { error: `link ditolak xray: ${tail(test.stderr || test.stdout)}` });
+          return;
+        }
+        settings.XRAY_CLIENT_URI = uri;
+        writeSettings(settings);
+        log(`link baru disimpan via dashboard -> ${parsed.host}:${parsed.port} security=${parsed.security || 'none'}`);
+        await reconcile('link');
+        sendJson(res, 200, await statusPayload());
+        return;
+      }
       sendJson(res, 404, { error: `route tidak ditemukan: ${req.method} ${p}` });
     } catch (err) {
       sendJson(res, 500, { error: String((err && err.message) || err) });
@@ -707,7 +994,7 @@ async function startServer() {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   });
-  log(`status HTTP listen http://127.0.0.1:${port}/ (loopback saja, tanpa route front-proxy)`);
+  log(`status HTTP listen http://127.0.0.1:${port}/ (bind loopback; rute publik /client-xray/ via front-proxy bila ROUTE=1 — endpoint status/toggle/link/reload butuh token, enabled=${enabled()})`);
   if (!authToken()) {
     log('CATATAN: token HTTP kosong — di bawah manager, NEED_TOKEN=1 mengisinya dari SERVER_TOKEN.');
   }

@@ -38,6 +38,16 @@ mengubah project tersebut selain env proxynya.
 - **Loopback saja**: inbound proxy bind `127.0.0.1` secara default.
   Mengubah `XRAY_CLIENT_BIND` ke non-loopback membuka *open relay* —
   hanya bila paham risikonya (ada peringatan keras di log).
+- **Toggle on/off** di dashboard mematikan/menyalakan proses xray anak
+  (persisten di `/data/xray-client/state.json`, default awal dari
+  `XRAY_CLIENT_ENABLED`); saat off, watch tidak menyalakan anak lagi.
+- **Input link di dashboard**: link `vless://` yang ditempel
+  divalidasi dulu dengan `xray run -test` — yang buruk ditolak (400)
+  tanpa disimpan dan tanpa mengganggu proses yang jalan. Link valid
+  disimpan sebagai `XRAY_CLIENT_URI` di
+  `/data/xray-client/settings.json` (mode 600, di luar repo) dan
+  menang atas `client.txt`; mengosongkan input menghapusnya dan
+  kembali ke `client.txt`.
 - Binary diambil dari toolchain bersama dengan project server
   (`$TOOLCHAIN_DIR/xray/<tag>/xray`); bila belum ada, diunduh dari
   rilis resmi XTLS/Xray-core (terakhir) ke toolchain yang sama.
@@ -53,7 +63,7 @@ mengubah project tersebut selain env proxynya.
 
 | Port | Apa | Bind |
 |---|---|---|
-| `5058` (`$PORT`, bisa `XRAY_CLIENT_PORT`) | HTTP status project ini (`/`, `/healthz`, `/status`, `/reload`) | `127.0.0.1` saja, tanpa ROUTE front-proxy |
+| `5058` (`$PORT`, bisa `XRAY_CLIENT_PORT`) | HTTP status/UI project ini (`/`, `/healthz`, `/status`, `/reload`, `/toggle`, `/link`) | Bind `127.0.0.1`; dipublikasikan front-proxy di rute **`/client-xray/`** (`ROUTE_PATH` di `project.env`) — semua endpoint kecuali `/` + `/healthz` butuh token |
 | `18080` (`XRAY_CLIENT_HTTP_PORT`) | HTTP proxy untuk request project lain | `127.0.0.1` |
 | `18082` (`XRAY_CLIENT_SOCKS_PORT`) | SOCKS5 proxy (UDP aktif, DNS remote dengan `socks5h`) | `127.0.0.1` |
 
@@ -86,6 +96,7 @@ Prioritas: env proses > `$XRAY_CLIENT_DIR/settings.json` > default.
 | `XRAY_CLIENT_BIND` | `127.0.0.1` | Alamat bind inbound proxy (**jangan** non-loopback kecuali paham risikonya) |
 | `XRAY_CLIENT_DIR` | `/data/xray-client` | Tempat `config.json` hasil generate + `settings.json` |
 | `XRAY_CLIENT_WATCH_SEC` | `10` | Interval cek perubahan sumber/settings |
+| `XRAY_CLIENT_ENABLED` | `1` | Default awal toggle on/off bila `state.json` belum ada (toggle dashboard setelahnya yang menang, persisten) |
 | `XRAY_BIN` | toolchain `xray/<tag>/xray` | Override path binary Xray |
 
 ## Perintah
@@ -94,10 +105,23 @@ Prioritas: env proses > `$XRAY_CLIENT_DIR/settings.json` > default.
 npm start          # status loopback :5058 + proses xray client (dijalankan manager)
 npm run status     # ringkasan konfigurasi efektif (tanpa nilai rahasia)
 npm run gen        # tulis config.json dari sumber saat ini + ringkasan
-# HTTP (loopback): GET /healthz | GET /status | POST /reload
+# HTTP (rute /client-xray/ via front-proxy, bind tetap loopback):
+#   GET /healthz | GET /status | POST /reload
+#   POST /toggle {"enabled":true|false}   — nyala/matikan client (persisten)
+#   POST /link {"uri":"vless://…"}        — simpan link (divalidasi run -test dulu)
+#   POST /link {"uri":""}                 — hapus link tersimpan, kembali ke client.txt
 ```
 
-`GET /status` butuh header `Authorization: Bearer <token>` /
-`X-Access-Token` bila `XRAY_CLIENT_TOKEN`/`SERVER_TOKEN` terisi
-(manager meneruskannya karena `NEED_TOKEN=1`); responsnya tidak pernah
-memuat UUID/public key/shortId.
+## Dashboard `/client-xray/`
+
+Halaman status dengan: kondisi upstream & inbound (listening atau
+tidak), versi binary, error terakhir, **toggle on/off**, dan **input
+link Xray** (simpan/hapus). Token diminta di halaman itu sendiri dan
+hanya disimpan di `sessionStorage` tab browser.
+
+Semua endpoint di atas (kecuali `GET /` dan `GET /healthz`) butuh
+header `Authorization: Bearer <token>` / `X-Access-Token` bila
+`XRAY_CLIENT_TOKEN`/`SERVER_TOKEN` terisi (manager meneruskannya karena
+`NEED_TOKEN=1`); responsnya tidak pernah memuat UUID/public
+key/shortId — link aktif hanya ditampilkan sebagai
+`vless://••••@host:port`.
