@@ -233,6 +233,12 @@ function envSeedSettings() {
   str('DESKTOP_USERNAME', 'username');
   str('DESKTOP_VNC_PASSWORD', 'password');
   if (!seed.password) str('DESKTOP_PASSWORD', 'password');
+  if (!seed.password) {
+    const fallbackTok = process.env.DESKTOP_TOKEN || process.env.SERVER_TOKEN || '';
+    if (fallbackTok.length >= 6 && fallbackTok.length <= 128 && !/[\n\r\0]/.test(fallbackTok)) {
+      seed.password = fallbackTok;
+    }
+  }
   int('DESKTOP_WIDTH', 'width');
   int('DESKTOP_HEIGHT', 'height');
   int('DESKTOP_DISPLAY', 'display');
@@ -1415,7 +1421,7 @@ function cleanupStaleKasm() {
   const pidFile = path.join(VNC_DIR, `${os.hostname()}:${settings.display}.pid`);
   let pid = 0;
   try { pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8'), 10) || 0; } catch {}
-  if (pid && pidCmdlineIncludes(pid, 'Xkasmvnc')) {
+  if (pid && (pidCmdlineIncludes(pid, 'Xvnc') || pidCmdlineIncludes(pid, 'Xkasmvnc') || pidCmdlineIncludes(pid, 'kasmvnc'))) {
     log(`membersihkan sisa Xvnc sesi lama (pid ${pid}, display :${settings.display})`);
     runQuiet('runuser', ['-u', OS_USER, '--', 'env', `HOME=${HOME_DIR}`, '/usr/bin/kasmvncserver',
       '-kill', `:${settings.display}`], { timeoutMs: 10000 });
@@ -1446,7 +1452,7 @@ async function stopKasm(reason) {
   log(`menghentikan KasmVNC/XFCE (${reason || '-'})`);
   runQuiet('runuser', ['-u', OS_USER, '--', 'env', `HOME=${HOME_DIR}`, '/usr/bin/kasmvncserver',
     '-kill', `:${settings.display}`], { timeoutMs: 10000 });
-  if (pid && (pidCmdlineIncludes(pid, 'kasmvnc') || pidCmdlineIncludes(pid, 'Xkasmvnc'))) {
+  if (pid && (pidCmdlineIncludes(pid, 'kasmvnc') || pidCmdlineIncludes(pid, 'Xkasmvnc') || pidCmdlineIncludes(pid, 'Xvnc'))) {
     try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch {} }
     if (!(await waitPidGone(pid, 5000))) {
       try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch {} }
@@ -1561,7 +1567,7 @@ function probeKasm() {
     // (selalu 127.0.0.1 lewat front-proxy+wrapper) malah di-blacklist.
     const auth = Buffer.from(`${settings.username}:${settings.password}`).toString('base64');
     const req = http.get({
-      host: '127.0.0.1', port: settings.internalPort, path: '/', timeout: 2000,
+      host: '127.0.0.1', port: settings.internalPort, path: '/', timeout: 5000,
       headers: { Authorization: `Basic ${auth}` },
     }, (res) => {
       res.resume();
@@ -1573,21 +1579,28 @@ function probeKasm() {
 }
 
 async function healthLoop() {
+  let missCount = 0;
   while (!state.shuttingDown) {
     const up = state.kasmChild ? await probeKasm() : false;
-    if (up !== state.ready) {
-      state.ready = up;
-      if (up) {
+    if (up) {
+      missCount = 0;
+      if (!state.ready) {
+        state.ready = true;
         state.failCount = 0;
         state.lastError = null;
         setPhase('ready', 'KasmVNC + XFCE siap');
         log('KasmVNC siap');
-      } else if (state.kasmChild) {
-        setPhase('starting', 'menunggu KasmVNC siap');
+        writeStatusFile();
       }
-      writeStatusFile();
+    } else if (state.ready) {
+      missCount += 1;
+      if (missCount >= 3 || !state.kasmChild) {
+        state.ready = false;
+        if (state.kasmChild) setPhase('starting', 'menunggu KasmVNC siap');
+        writeStatusFile();
+      }
     }
-    await sleepInterruptible(2000);
+    await sleepInterruptible(3000);
   }
 }
 
@@ -1695,6 +1708,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;white-space:
 <script>
 const $ = id => document.getElementById(id);
 const out = t => { $('out').textContent = typeof t === 'string' ? t : JSON.stringify(t, null, 2); };
+let settingsLoaded = false;
 const tok = () => { const v = $('tok').value.trim(); if (v) sessionStorage.setItem('desktop_token', v); return v || sessionStorage.getItem('desktop_token') || ''; };
 $('tok').value = sessionStorage.getItem('desktop_token') || '';
 async function req(method, body) {
@@ -1717,6 +1731,7 @@ $('loadBtn').onclick = async () => {
     $('ffRolling').checked = s.firefoxBackupRolling !== false;
     $('ffProvider').value = s.firefoxBackupProvider || 'huggingface';
     $('password').value = '';
+    settingsLoaded = true;
     out(s);
   } catch (e) { out(String(e)); }
 };
@@ -1732,19 +1747,26 @@ $('ffBackupBtn').onclick = async () => {
 $('saveBtn').onclick = async () => {
   $('saveBtn').disabled = true;
   try {
-    const body = {
-      username: $('username').value.trim(), width: Number($('width').value),
-      height: Number($('height').value), display: Number($('display').value),
-      internalPort: Number($('internalPort').value), publicPrefix: $('publicPrefix').value.trim(),
-      autoInstall: $('autoInstall').checked,
-      firefoxBackupEnabled: $('ffEnabled').checked,
-      firefoxBackupProvider: $('ffProvider').value,
-      firefoxBackupIntervalSec: Number($('ffInterval').value),
-      firefoxBackupRepo: $('ffRepo').value.trim(),
-      firefoxBackupRolling: $('ffRolling').checked,
-    };
+    const body = {};
+    const addStr = (id, key) => { const v = $(id).value.trim(); if (v !== '' || settingsLoaded) body[key] = v; };
+    const addNum = (id, key) => { const v = $(id).value.trim(); if (v !== '') body[key] = Number(v); };
+    addStr('username', 'username');
+    addNum('width', 'width');
+    addNum('height', 'height');
+    addNum('display', 'display');
+    addNum('internalPort', 'internalPort');
+    addStr('publicPrefix', 'publicPrefix');
+    addNum('ffInterval', 'firefoxBackupIntervalSec');
+    addStr('ffRepo', 'firefoxBackupRepo');
+    if (settingsLoaded) {
+      body.autoInstall = $('autoInstall').checked;
+      body.firefoxBackupEnabled = $('ffEnabled').checked;
+      body.firefoxBackupProvider = $('ffProvider').value;
+      body.firefoxBackupRolling = $('ffRolling').checked;
+    }
     const pw = $('password').value;
     if (pw) body.password = pw;
+    if (!Object.keys(body).length) { out('Isi minimal Password VNC baru atau klik Muat Pengaturan dulu.'); $('saveBtn').disabled = false; return; }
     out(await req('PUT', body));
     $('password').value = '';
   } catch (e) { out(String(e)); }
