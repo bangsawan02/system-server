@@ -353,10 +353,42 @@ function authToken() {
 }
 function isAuthorized(req) {
   const token = authToken();
-  if (!token) return true; // pola sama seperti project lain; manager selalu mengisinya via NEED_TOKEN=1
+  if (!token) return process.env.ALLOW_NO_AUTH === '1';
   const header = req.headers.authorization || req.headers['x-access-token'] || '';
   const given = header.replace(/^Bearer\s+/i, '').trim();
   return Boolean(given) && timingSafeEq(given, token);
+}
+
+function minMemMB() {
+  const n = Number(process.env.MIN_MEM_MB);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 1024;
+}
+
+function readMemAvailableMB() {
+  try {
+    const text = fs.readFileSync('/proc/meminfo', 'utf8');
+    const m = text.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+    if (m) return Math.floor(Number(m[1]) / 1024);
+  } catch {}
+  return null;
+}
+
+function assertMemoryFor(label, requiredMB = minMemMB()) {
+  if (requiredMB <= 0) return;
+  const avail = readMemAvailableMB();
+  if (avail !== null && avail < requiredMB) {
+    throw new Error(`memori bebas terlalu kecil untuk ${label} (${avail} MB < batas ${requiredMB} MB) — ditunda agar tidak OOM`);
+  }
+}
+
+function sha256FileStream(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
 }
 
 // --- Menjalankan perintah (install/logging) ---------------------------------
@@ -369,6 +401,14 @@ function runStreaming(cmd, args, opts = {}) {
       env: { ...process.env, ...(opts.env || {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    let done = false;
+    let timer = null;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      resolve(res);
+    };
     const toLog = (chunk) => {
       const text = chunk.toString();
       appendInstallLog(text);
@@ -376,13 +416,14 @@ function runStreaming(cmd, args, opts = {}) {
     };
     child.stdout.on('data', toLog);
     child.stderr.on('data', toLog);
-    child.on('error', (err) => resolve({ code: -1, error: err.message }));
-    child.on('close', (code) => resolve({ code }));
+    child.on('error', (err) => finish({ code: -1, error: err.message }));
+    child.on('close', (code) => finish({ code }));
     if (opts.input) { try { child.stdin.end(opts.input); } catch {} } else {
       try { child.stdin.end(); } catch {}
     }
     if (opts.timeoutMs) {
-      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, opts.timeoutMs);
+      timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, opts.timeoutMs);
+      timer.unref?.();
     }
   });
 }
@@ -453,6 +494,7 @@ async function ensurePackages() {
     throw new Error(`binary belum terpasang (${missing.join(', ')}) dan autoInstall=false. ` +
       `Pasang manual (apt-get install ${XFCE_PACKAGES.join(' ')} + kasmvncserver .deb) atau set autoInstall=true lewat /__settings.`);
   }
+  assertMemoryFor('install XFCE/KasmVNC', minMemMB());
   const kasmMissing = missing.includes('kasmvncserver') || missing.includes('Xkasmvnc');
   appendInstallLog(`\n--- [${nowIso()}] install on-demand desktop: hilang ${missing.join(', ')} ---\n`);
   setPhase('installing', 'apt-get update');
@@ -511,6 +553,7 @@ async function ensureFirefox() {
       throw new Error(`Firefox ESR belum terpasang (${FIREFOX_BIN} tidak ada) dan autoInstall=false. ` +
         'Pasang manual atau set autoInstall=true lewat /__settings.');
     }
+    assertMemoryFor('install Firefox ESR', minMemMB());
     if (!fs.existsSync(FIREFOX_TAR)) {
       setPhase('installing', 'download Firefox ESR (tarball resmi Mozilla)');
       const osParam = process.arch === 'x64' ? 'linux64'
@@ -549,6 +592,121 @@ async function ensureFirefox() {
   if (!firefoxInstalled()) {
     throw new Error(`Firefox ESR tetap tidak ada di ${FIREFOX_BIN} setelah install`);
   }
+  applyLightweightFirefox();
+}
+
+// --- Profil ringan Firefox ESR (hemat RAM/CPU di Cloud Run) -----------------
+
+const FF_LIGHT_PREFS = {
+  'dom.ipc.processCount': 2,
+  'dom.ipc.processCount.webIsolated': 1,
+  'fission.autostart': false,
+  'browser.cache.disk.enable': false,
+  'browser.cache.memory.enable': true,
+  'browser.cache.memory.capacity': 32768,
+  'browser.sessionhistory.max_total_viewers': 0,
+  'browser.sessionstore.max_tabs_undo': 3,
+  'browser.sessionstore.interval': 60000,
+  'browser.tabs.unloadOnLowMemory': true,
+  'layers.acceleration.disabled': true,
+  'toolkit.cosmeticAnimations.enabled': false,
+  'general.smoothScroll': false,
+  'network.prefetch-next': false,
+  'network.dns.disablePrefetch': true,
+  'network.http.speculative-parallel-limit': 0,
+  'media.autoplay.default': 5,
+  'browser.newtabpage.activity-stream.feeds.section.topstories': false,
+  'browser.newtabpage.activity-stream.feeds.system.topsites': false,
+  'browser.newtabpage.activity-stream.showSponsored': false,
+  'browser.newtabpage.activity-stream.showSponsoredTopSites': false,
+  'extensions.pocket.enabled': false,
+  'toolkit.telemetry.enabled': false,
+  'datareporting.healthreport.uploadEnabled': false,
+  'app.shield.optoutstudies.enabled': false,
+  'browser.ping-centre.telemetry': false,
+  'app.update.auto': false,
+  'extensions.update.enabled': false,
+};
+
+function applyLightweightFirefox() {
+  // 1) Enterprise policy di $FIREFOX_DIR/distribution/policies.json (tanpa menimpa custom user).
+  try {
+    const distDir = path.join(FIREFOX_DIR, 'distribution');
+    const policyPath = path.join(distDir, 'policies.json');
+    let canWrite = true;
+    if (fs.existsSync(policyPath)) {
+      const existing = fs.readFileSync(policyPath, 'utf8');
+      if (!existing.includes('desktop-project:managed-lightweight-firefox')) canWrite = false;
+    }
+    if (canWrite && fs.existsSync(FIREFOX_DIR)) {
+      fs.mkdirSync(distDir, { recursive: true });
+      const lockedPrefs = {};
+      for (const [k, v] of Object.entries(FF_LIGHT_PREFS)) {
+        lockedPrefs[k] = { Value: v, Status: 'default' };
+      }
+      const policy = {
+        __comment: 'desktop-project:managed-lightweight-firefox',
+        policies: {
+          DisableAppUpdate: true,
+          DisableFirefoxAccounts: true,
+          DisableFirefoxStudies: true,
+          DisablePocket: true,
+          DisableTelemetry: true,
+          DisableFormHistory: true,
+          HardwareAcceleration: false,
+          DontCheckDefaultBrowser: true,
+          FirefoxHome: {
+            Search: true,
+            TopSites: false,
+            SponsoredTopSites: false,
+            Highlights: false,
+            Pocket: false,
+            SponsoredPocket: false,
+            Snippets: false,
+            Locked: false,
+          },
+          UserMessaging: {
+            WhatsNew: false,
+            ExtensionRecommendations: false,
+            FeatureRecommendations: false,
+            UrlbarInterventions: false,
+            SkipOnboarding: true,
+            MoreFromMozilla: false,
+          },
+          Preferences: lockedPrefs,
+        },
+      };
+      writeAtomic(policyPath, JSON.stringify(policy, null, 2) + '\n', 0o644);
+    }
+  } catch (err) {
+    log(`gagal menulis policies.json ringan Firefox: ${err.message}`);
+  }
+
+  // 2) user.js di profil Firefox yang sudah ada (menghormati edit manual tanpa marker).
+  try {
+    const lines = [
+      '// desktop-project:managed-lightweight-firefox',
+      '// Optimasi hemat RAM/CPU untuk container Cloud Run. Hapus baris marker di atas untuk mengelola manual.',
+      ...Object.entries(FF_LIGHT_PREFS).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`),
+      '',
+    ].join('\n');
+    for (const root of [path.join(HOME_DIR, '.config', 'mozilla', 'firefox'), path.join(HOME_DIR, '.mozilla', 'firefox')]) {
+      if (!fs.existsSync(root)) continue;
+      for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const profDir = path.join(root, ent.name);
+        if (!/default/i.test(ent.name) && !fs.existsSync(path.join(profDir, 'prefs.js'))) continue;
+        const userJs = path.join(profDir, 'user.js');
+        if (fs.existsSync(userJs)) {
+          const old = fs.readFileSync(userJs, 'utf8');
+          if (!old.includes('desktop-project:managed-lightweight-firefox')) continue;
+        }
+        writeUserFile(userJs, lines, 0o644, true);
+      }
+    }
+  } catch (err) {
+    log(`gagal menulis user.js ringan Firefox: ${err.message}`);
+  }
 }
 
 // --- Backup profil Firefox ke GitHub (meniru opencode-backup) ----------------
@@ -582,12 +740,21 @@ function runCapture(cmd, args, opts = {}) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = ''; let err = '';
+    let done = false;
+    let timer = null;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      resolve(res);
+    };
     child.stdout.on('data', (d) => { out = (out + d).slice(-1024 * 1024); });
     child.stderr.on('data', (d) => { err = (err + d).slice(-1024 * 1024); });
-    child.on('error', (e) => resolve({ code: -1, stdout: out, stderr: `${err} ${e.message}` }));
-    child.on('close', (code) => resolve({ code, stdout: out, stderr: err }));
+    child.on('error', (e) => finish({ code: -1, stdout: out, stderr: `${err} ${e.message}` }));
+    child.on('close', (code) => finish({ code, stdout: out, stderr: err }));
     if (opts.timeoutMs) {
-      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, opts.timeoutMs);
+      timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, opts.timeoutMs);
+      timer.unref?.();
     }
   });
 }
@@ -611,7 +778,9 @@ function saveFFBackupState() {
       consecutiveFailures: backupState.consecutiveFailures,
       updatedAt: nowIso(),
     }, null, 2) + '\n', 0o600);
-  } catch {}
+  } catch (err) {
+    log(`gagal menyimpan state backup Firefox: ${err.message}`);
+  }
 }
 
 function firefoxProfileSources() {
@@ -856,6 +1025,7 @@ async function ensureGitLfs() {
   if (!settings.autoInstall) {
     throw new Error('git-lfs belum terpasang dan autoInstall=false — snapshot Hugging Face butuh git-lfs untuk file >10MiB');
   }
+  assertMemoryFor('install git-lfs', Math.min(minMemMB(), 256));
   setPhase('installing', 'apt-get install git-lfs (dependensi backup Hugging Face)');
   appendInstallLog(`\n--- [${nowIso()}] install git-lfs untuk backup Hugging Face ---\n`);
   let r = await runStreaming('apt-get', ['update'], { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 });
@@ -982,31 +1152,45 @@ async function snapshotFirefox(reason = 'manual') {
     if (tr.code !== 0) throw new Error(`tar profil Firefox gagal (exit ${tr.code}): ${tailText(tr.stderr)}`);
     const size = fs.statSync(tmpTar).size;
     if (size < 1024) throw new Error(`snapshot terlalu kecil (${size} byte) — push dibatalkan`);
-    const sha = sha256String(fs.readFileSync(tmpTar));
+    const sha = await sha256FileStream(tmpTar);
 
     await ensureGitLfs();
     const target = await resolveFFBackupTarget();
-    const prep = await prepareFFClone(target);
-    fs.copyFileSync(tmpTar, path.join(prep.dir, 'firefox-profile.tar.gz'));
-    const manifest = {
-      createdAt: nowIso(),
-      reason,
-      firefoxEsrVersion: firefoxVersion(),
-      sources,
-      excludes: FF_TAR_EXCLUDES,
-      tarFile: 'firefox-profile.tar.gz',
-      tarSha256: sha,
-      tarSize: size,
-      repo: target.display,
-      provider: settings.firefoxBackupProvider,
-      branch: settings.firefoxBackupBranch,
-      note: 'Restore: berhenti dulu sesi desktop/Firefox, lalu tar -xzf firefox-profile.tar.gz -C /data/desktop/home',
-    };
-    fs.writeFileSync(path.join(prep.dir, 'firefox-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-    fs.writeFileSync(path.join(prep.dir, 'FIREFOX-BACKUP-README.md'), FF_BACKUP_README);
-    if (ffIsHF()) ensureGitAttributes(prep.dir);
-
-    const result = await commitFFPush(prep.dir, sha);
+    let manifest = null;
+    let result = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const prep = await prepareFFClone(target);
+      fs.copyFileSync(tmpTar, path.join(prep.dir, 'firefox-profile.tar.gz'));
+      manifest = {
+        createdAt: nowIso(),
+        reason,
+        firefoxEsrVersion: firefoxVersion(),
+        sources,
+        excludes: FF_TAR_EXCLUDES,
+        tarFile: 'firefox-profile.tar.gz',
+        tarSha256: sha,
+        tarSize: size,
+        repo: target.display,
+        provider: settings.firefoxBackupProvider,
+        branch: settings.firefoxBackupBranch,
+        note: 'Restore: berhenti dulu sesi desktop/Firefox, lalu tar -xzf firefox-profile.tar.gz -C /data/desktop/home',
+      };
+      fs.writeFileSync(path.join(prep.dir, 'firefox-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+      fs.writeFileSync(path.join(prep.dir, 'FIREFOX-BACKUP-README.md'), FF_BACKUP_README);
+      if (ffIsHF()) ensureGitAttributes(prep.dir);
+      try {
+        result = await commitFFPush(prep.dir, sha);
+        break;
+      } catch (err) {
+        const isConflict = /non-fast-forward|stale info|rejected|failed to push/i.test(err.message || '');
+        if (attempt === 1 && isConflict) {
+          log(`push Firefox bentrok dengan commit remote — mencoba ulang sekali dari HEAD terbaru...`);
+          await sleep(1500);
+          continue;
+        }
+        throw err;
+      }
+    }
     backupState.lastAt = manifest.createdAt;
     backupState.lastSha256 = sha;
     backupState.lastSize = size;
@@ -1224,6 +1408,7 @@ function prepareHome() {
     '',
   ].join('\n');
   writeUserFile(path.join(appDir, 'firefox-esr.desktop'), ffEntry, 0o644, true);
+  applyLightweightFirefox();
 }
 
 function cleanupStaleKasm() {
@@ -1261,7 +1446,7 @@ async function stopKasm(reason) {
   log(`menghentikan KasmVNC/XFCE (${reason || '-'})`);
   runQuiet('runuser', ['-u', OS_USER, '--', 'env', `HOME=${HOME_DIR}`, '/usr/bin/kasmvncserver',
     '-kill', `:${settings.display}`], { timeoutMs: 10000 });
-  if (pid) {
+  if (pid && (pidCmdlineIncludes(pid, 'kasmvnc') || pidCmdlineIncludes(pid, 'Xkasmvnc'))) {
     try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch {} }
     if (!(await waitPidGone(pid, 5000))) {
       try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch {} }
@@ -1595,15 +1780,145 @@ function kasmWebsocketPath() {
   return settings.publicPrefix ? `${settings.publicPrefix}/websockify` : 'websockify';
 }
 
+const KASM_NAV_BAR_SNIPPET = `<!-- desktop-project:scroll-nav -->
+<style>
+#__deskNav{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:999px;background:rgba(15,23,42,.82);backdrop-filter:blur(6px);box-shadow:0 4px 16px rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.16);font-family:system-ui,-apple-system,sans-serif;user-select:none;-webkit-user-select:none;touch-action:manipulation}
+#__deskNav button{appearance:none;border:0;border-radius:999px;background:rgba(255,255,255,.14);color:#f8fafc;font-size:13px;font-weight:600;line-height:1;padding:9px 13px;cursor:pointer;touch-action:manipulation;min-width:38px}
+#__deskNav button:hover,#__deskNav button:active{background:rgba(59,130,246,.85)}
+#__deskNav button.min{background:transparent;color:#cbd5e1;padding:9px 9px;min-width:28px;font-size:14px}
+#__deskNav.collapsed{left:auto;right:12px;transform:none;padding:4px}
+#__deskNav.collapsed .nav-act{display:none}
+</style>
+<div id="__deskNav" role="toolbar" aria-label="Navigasi gulir desktop">
+  <button type="button" class="nav-act" data-act="pgup" title="Page Up">&#x2912;</button>
+  <button type="button" class="nav-act" data-act="up" title="Gulir naik">&#x25B2; Naik</button>
+  <button type="button" class="nav-act" data-act="down" title="Gulir turun">&#x25BC; Turun</button>
+  <button type="button" class="nav-act" data-act="pgdn" title="Page Down">&#x2913;</button>
+  <button type="button" class="min" data-act="toggle" title="Sembunyikan/tampilkan tombol">&#x2212;</button>
+</div>
+<script>
+(function(){
+  var bar=document.getElementById('__deskNav');
+  if(!bar) return;
+  var key='desktop_nav_collapsed';
+  var tbtn=bar.querySelector('[data-act="toggle"]');
+  function setCollapsed(c){
+    bar.classList.toggle('collapsed', c);
+    if(tbtn) tbtn.innerHTML = c ? '&#x2195;' : '&#x2212;';
+    try{ localStorage.setItem(key, c ? '1' : '0'); }catch(e){}
+  }
+  try{ if(localStorage.getItem(key)==='1') setCollapsed(true); }catch(e){}
+  function getTarget(){
+    var list=document.querySelectorAll('canvas');
+    var best=null, area=0;
+    for(var i=0;i<list.length;i++){
+      var r=list[i].getBoundingClientRect();
+      var a=r.width*r.height;
+      if(a>area){ area=a; best=list[i]; }
+    }
+    return best || document.activeElement || document.body;
+  }
+  function sendWheel(dy){
+    var el=getTarget();
+    if(!el) return;
+    var r=el.getBoundingClientRect ? el.getBoundingClientRect() : {left:0,top:0,width:window.innerWidth,height:window.innerHeight};
+    var cx=Math.round(r.left + (r.width||window.innerWidth)/2);
+    var cy=Math.round(r.top + (r.height||window.innerHeight)/2);
+    try{
+      el.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,view:window,clientX:cx,clientY:cy,deltaX:0,deltaY:dy,deltaMode:0}));
+    }catch(e){}
+  }
+  function sendKey(keyName,code,vk){
+    var el=getTarget();
+    var target=(el && el.tagName==='CANVAS') ? el : (document.activeElement || document.body);
+    try{
+      if(el && el.focus) el.focus({preventScroll:true});
+      target.dispatchEvent(new KeyboardEvent('keydown',{key:keyName,code:code,keyCode:vk,which:vk,bubbles:true,cancelable:true}));
+      setTimeout(function(){
+        target.dispatchEvent(new KeyboardEvent('keyup',{key:keyName,code:code,keyCode:vk,which:vk,bubbles:true,cancelable:true}));
+      },35);
+    }catch(e){}
+  }
+  function fire(act){
+    if(act==='up') sendWheel(-240);
+    else if(act==='down') sendWheel(240);
+    else if(act==='pgup') sendKey('PageUp','PageUp',33);
+    else if(act==='pgdn') sendKey('PageDown','PageDown',34);
+  }
+  var holdTimer=null;
+  function stopHold(){ if(holdTimer){ clearInterval(holdTimer); holdTimer=null; } }
+  bar.addEventListener('pointerdown',function(ev){
+    var b=ev.target.closest('button');
+    if(!b) return;
+    ev.stopPropagation();
+    var act=b.getAttribute('data-act');
+    if(act==='toggle'){ setCollapsed(!bar.classList.contains('collapsed')); return; }
+    ev.preventDefault();
+    stopHold();
+    fire(act);
+    holdTimer=setInterval(function(){ fire(act); }, 110);
+  });
+  ['pointerup','pointercancel','pointerleave','blur'].forEach(function(evt){
+    window.addEventListener(evt, stopHold);
+  });
+  bar.addEventListener('click', function(ev){ ev.stopPropagation(); });
+})();
+</script>`;
+
+function isVncHtmlPath(upstreamPath) {
+  const onlyPath = String(upstreamPath || '').split('?', 1)[0];
+  return onlyPath === '/vnc.html' || onlyPath === '/screen.html';
+}
+
 function proxyToKasm(req, res, upstreamPath) {
+  const injectNav = req.method === 'GET' && isVncHtmlPath(upstreamPath);
   const headers = { ...req.headers, host: `127.0.0.1:${settings.internalPort}` };
+  if (injectNav) delete headers['accept-encoding'];
   const upstream = http.request({
     host: '127.0.0.1', port: settings.internalPort,
     method: req.method, path: upstreamPath, headers,
   }, (upRes) => {
+    const ct = String(upRes.headers['content-type'] || '').toLowerCase();
+    const ce = String(upRes.headers['content-encoding'] || '').toLowerCase();
+    if (injectNav && upRes.statusCode === 200 && ct.includes('text/html') && (!ce || ce === 'identity')) {
+      const chunks = [];
+      let total = 0;
+      let overflow = false;
+      upRes.on('data', (c) => {
+        total += c.length;
+        if (total > 2 * 1024 * 1024) {
+          overflow = true;
+          chunks.length = 0;
+          upRes.destroy();
+          if (!res.headersSent) sendJson(res, 502, { error: 'halaman KasmVNC terlalu besar untuk injeksi navigasi' });
+          return;
+        }
+        chunks.push(c);
+      });
+      upRes.on('end', () => {
+        if (overflow || res.writableEnded) return;
+        let html = Buffer.concat(chunks).toString('utf8');
+        if (!html.includes('desktop-project:scroll-nav')) {
+          if (/<\/body>/i.test(html)) html = html.replace(/<\/body>/i, `${KASM_NAV_BAR_SNIPPET}</body>`);
+          else html += KASM_NAV_BAR_SNIPPET;
+        }
+        const outBuf = Buffer.from(html, 'utf8');
+        const outHeaders = { ...upRes.headers };
+        delete outHeaders['content-encoding'];
+        delete outHeaders['transfer-encoding'];
+        delete outHeaders['content-security-policy'];
+        outHeaders['content-length'] = String(outBuf.length);
+        res.writeHead(upRes.statusCode || 200, outHeaders);
+        res.end(outBuf);
+      });
+      return;
+    }
     res.writeHead(upRes.statusCode || 502, upRes.headers);
     upRes.pipe(res);
   });
+  const abortUpstream = () => { if (!res.writableEnded) upstream.destroy(); };
+  req.on('aborted', abortUpstream);
+  res.on('close', abortUpstream);
   upstream.on('error', (err) => {
     if (res.headersSent) { res.destroy(); return; }
     if (state.phase === 'installing' || state.phase === 'starting') {
@@ -1622,6 +1937,7 @@ function handleUpgrade(req, socket, head) {
     const p = stripPrefix(url.pathname);
     if (p !== '/websockify' && !p.startsWith('/websockify/')) { socket.destroy(); return; }
     const upstream = net.connect(settings.internalPort, '127.0.0.1', () => {
+      upstream.setTimeout(0);
       const lines = [`GET ${p}${url.search} HTTP/1.1`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const k = req.rawHeaders[i]; const v = req.rawHeaders[i + 1];
@@ -1632,6 +1948,7 @@ function handleUpgrade(req, socket, head) {
       upstream.pipe(socket);
       socket.pipe(upstream);
     });
+    upstream.setTimeout(10000, () => upstream.destroy());
     upstream.on('error', () => socket.destroy());
     socket.on('error', () => upstream.destroy());
   } catch { socket.destroy(); }
@@ -1646,6 +1963,15 @@ async function handleHttp(req, res) {
     return sendJson(res, 200, { status: 'ok', phase: state.phase, ready: state.ready, project: PROJECT, time: nowIso() });
   }
   if (req.method === 'GET' && p === '/__status') {
+    if (!isAuthorized(req)) {
+      return sendJson(res, 200, {
+        project: PROJECT,
+        phase: state.phase,
+        step: state.step || '',
+        ready: state.ready,
+        time: nowIso(),
+      });
+    }
     return sendJson(res, 200, statusPayload());
   }
   if (p === '/__settings' && req.method === 'GET') {
@@ -1733,7 +2059,9 @@ async function serve() {
   const port = Number(process.env.PORT || 5059) || 5059;
   if (settings.internalPort === port) throw new Error('internalPort sama dengan PORT wrapper');
   if (!authToken()) {
-    log('PERINGATAN: token auth kosong — endpoint __settings/__restart terbuka. Lewat manager NEED_TOKEN=1 mengisinya dari SERVER_TOKEN.');
+    log(process.env.ALLOW_NO_AUTH === '1'
+      ? 'CATATAN: token auth kosong dan ALLOW_NO_AUTH=1 — endpoint __settings/__restart terbuka.'
+      : 'PERINGATAN: token auth kosong — endpoint __settings/__restart/__firefox-backup dikunci (set DESKTOP_TOKEN/SERVER_TOKEN atau ALLOW_NO_AUTH=1).');
   }
   const server = http.createServer((req, res) => {
     handleHttp(req, res).catch((err) => {
@@ -1775,7 +2103,9 @@ async function cmdStatus() {
   const port = Number(process.env.PORT || 5059) || 5059;
   try {
     const body = await new Promise((resolve, reject) => {
-      const req = http.get({ host: '127.0.0.1', port, path: '/__status', timeout: 3000 }, (res) => {
+      const tok = authToken();
+      const reqHeaders = tok ? { Authorization: `Bearer ${tok}` } : {};
+      const req = http.get({ host: '127.0.0.1', port, path: '/__status', timeout: 3000, headers: reqHeaders }, (res) => {
         let data = '';
         res.on('data', (c) => { data += c; });
         res.on('end', () => resolve(data));
