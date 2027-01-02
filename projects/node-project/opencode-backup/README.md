@@ -1,8 +1,11 @@
-# opencode-backup — Backup/Restore Database OpenCode ke GitHub
+# opencode-backup — Backup/Restore Database OpenCode ke Hugging Face
 
 Project di `projects/node-project/` yang membuat **database OpenCode**
 (SQLite/WAL di `/data/opencode/data/opencode/opencode.db`) ter-backup
-otomatis ke **GitHub** dan bisa di-restore otomatis darinya.
+otomatis ke dataset repo privat **Hugging Face** bernama `backup`
+(repo yang sama dengan backup profil Firefox project `desktop`) dan bisa
+di-restore otomatis darinya. Provider lama GitHub masih bisa dipilih
+(`OPENCODE_BACKUP_PROVIDER=github`).
 
 ```
 OpenCode ──(jalan terus)──► opencode.db (WAL)
@@ -10,9 +13,9 @@ OpenCode ──(jalan terus)──► opencode.db (WAL)
                                 │ (sqlite backup API; OpenCode tidak dimatikan)
                                 ▼
                      opencode.db.gz + manifest.json
-                                │ push (GH_TOKEN via GIT_ASKPASS)
+                                │ push (token via GIT_ASKPASS; LFS di HF)
                                 ▼
-              repo GitHub PRIVAT terpisah (mis. <owner>/opencode-backup)
+        dataset repo HF PRIVAT <user>/backup (satu repo dgn Firefox desktop)
                                 │ restore dari tombol dashboard:
                                 │ OpenCode berhenti sesaat, DB ditukar,
                                 │ OpenCode nyala lagi (container tetap hidup)
@@ -20,7 +23,7 @@ OpenCode ──(jalan terus)──► opencode.db (WAL)
                      opencode.db dipulihkan (+ -wal/-shm lama dibuang)
 ```
 
-## Kenapa repo GitHub terpisah (bukan repo ini)?
+## Kenapa repo backup terpisah (bukan repo ini)?
 
 1. Repo `system-server` di-reset-hard oleh `repo-sync.sh` saat sync —
    clone/snapshot di dalamnya akan terhapus dan isinya ikut laporan
@@ -70,10 +73,12 @@ tanpa restart container.
 
 | Env | Default | Keterangan |
 |---|---|---|
-| `OPENCODE_BACKUP_REPO` | `<owner>/opencode-backup` (owner dari `SYSTEM_REPO_URL`/remote repo sistem) | `owner/repo`, nama repo saja, atau URL penuh (`https://…`, `git@…`, `file://…` untuk tes lokal) |
+| `OPENCODE_BACKUP_PROVIDER` | `huggingface` | `huggingface` = dataset repo HF `backup`; `github` = perilaku lama (<owner>/opencode-backup) |
+| `OPENCODE_BACKUP_REPO` | HF: `<userHF>/backup` · GitHub: `<owner>/opencode-backup` | `owner/repo`, nama repo saja, atau URL penuh (`https://…`, `git@…`, `file://…` untuk tes lokal) |
+| `HF_TOKEN` | — | Token Hugging Face (env, atau file `hf-token` mode 600 di `OPENCODE_BACKUP_DIR`/dir backup desktop). Token scoped-repo bisa ditolak `whoami` — isi repo eksplisit atau `HF_USERNAME` |
 | `OPENCODE_BACKUP_BRANCH` | `main` | Branch di repo backup |
 | `OPENCODE_BACKUP_ROLLING` | `1` | `1` = satu commit rolling (amend+force-with-lease); `0` = commit biasa |
-| `OPENCODE_BACKUP_AUTO_CREATE_REPO` | `1` | Buat repo privat via API GitHub bila belum ada (butuh `GH_TOKEN` dengan izin yang cukup) |
+| `OPENCODE_BACKUP_AUTO_CREATE_REPO` | `1` | Buat repo privat via API tujuan bila belum ada (butuh token dengan izin cukup). Di HF file snapshot (>10MiB) memakai Git LFS — `git-lfs` dipasang on-demand |
 | `OPENCODE_BACKUP_INTERVAL_SEC` | `600` | Interval backup berkala service. **Beda** dari `OPENCODE_BACKUP_INTERVAL` milik entrypoint (arsip tar `OPENCODE_BACKUP_FILE`) |
 | `OPENCODE_BACKUP_FIRST_DELAY_SEC` | `15` | Jeda backup pertama setelah service start |
 | `OPENCODE_BACKUP_DIR` | `/data/opencode-backup` | Clone repo backup + `state.json` + `settings.json` (volume persisten, di luar repo sistem) |
@@ -82,7 +87,7 @@ tanpa restart container.
 | `OPENCODE_DB_PATH` | `$OPENCODE_DATA_DIR/opencode/opencode.db` (atau `$XDG_DATA_HOME/…`, fallback `/data/opencode/data/opencode/opencode.db`) | Path DB sumber |
 | `OPENCODE_PID_FILE` | `$OPENCODE_HOME/opencode.pid` | Dipakai mendeteksi OpenCode hidup (pengaman restore) |
 | `OPENCODE_RESTORE_FORCE` | `0` | Boleh menimpa DB lokal berisi saat restore (tetap ditolak bila OpenCode hidup) |
-| `GH_TOKEN` | — | Token GitHub untuk repo backup (sudah ada untuk repo sistem). Hanya lewat `GIT_ASKPASS`, tidak ditulis ke remote URL |
+| `GH_TOKEN` | — | Token GitHub untuk repo backup (hanya mode provider `github`). Hanya lewat `GIT_ASKPASS`, tidak ditulis ke remote URL |
 
 ## Perintah
 
@@ -105,7 +110,7 @@ manager dari `SERVER_TOKEN`):
 | `GET /healthz` | Status hidup service (tanpa auth) |
 | `GET /status` | Konfigurasi efektif, state backup terakhir, status OpenCode |
 | `POST /backup` | Backup+push sekarang (`409` bila sedang berjalan, `502` bila gagal) |
-| `POST /restore` (`{"force":true,"restartOpencode":true}`) | Restore dari GitHub. Tanpa `restartOpencode`: `409` bila OpenCode hidup. Dengan `restartOpencode` (tombol dashboard): siklus berhenti-start proses OpenCode saja, container tidak restart; `409` bila instance baru terlanjur start oleh watchdog sebelum file terpasang |
+| `POST /restore` (`{"force":true,"restartOpencode":true}`) | Restore dari repo backup. Tanpa `restartOpencode`: `409` bila OpenCode hidup. Dengan `restartOpencode` (tombol dashboard): siklus berhenti-start proses OpenCode saja, container tidak restart; `409` bila instance baru terlanjur start oleh watchdog sebelum file terpasang |
 
 ## Restore manual
 
@@ -130,7 +135,8 @@ node projects/node-project/opencode-backup/restore.js --force --restart-opencode
   kode. Isi DB dapat memuat prompt, respons, dan rahasia dari sesi chat —
   jangan pernah commit snapshot ke repo `system-server` (`.gitignore`
   project ini melarang `*.db*` sebagai pengaman).
-- `GH_TOKEN` hanya diteruskan sebagai env `GIT_ASKPASS` sesaat; remote
-  URL clone bersih (`https://github.com/<owner>/<repo>.git`) tanpa token.
+- Token tujuan (`HF_TOKEN`/file `hf-token`, atau `GH_TOKEN` di mode
+  GitHub) hanya diteruskan sebagai env `GIT_ASKPASS` sesaat; remote
+  URL clone bersih tanpa token.
 - HTTP `POST /backup|/restore` butuh token; halaman `/` tidak pernah
   menanam token di HTML.

@@ -2,16 +2,18 @@
 'use strict';
 
 /* ============================================================================
- * opencode-backup — backup/restore otomatis database OpenCode ke GitHub
+ * opencode-backup — backup/restore otomatis database OpenCode
  *
  * Database OpenCode adalah SQLite (WAL) di $OPENCODE_DB_PATH (default
  * /data/opencode/data/opencode/opencode.db). Project ini:
  *   1. serve   (default, via npm start oleh manager.js): HTTP :5057 +
  *      loop berkala yang men-snapshot DB secara ONLINE (API backup SQLite,
- *      aman saat OpenCode hidup), gzip, lalu push ke repo GitHub privat
- *      terpisah khusus backup (default <owner>/opencode-backup).
+ *      aman saat OpenCode hidup), gzip, lalu push ke repo privat tujuan
+ *      OPENCODE_BACKUP_PROVIDER (default `huggingface`: dataset repo
+ *      <userHF>/backup — repo yang sama dengan backup profil Firefox oleh
+ *      project `desktop`; `github`: <owner>/opencode-backup seperti semula).
  *   2. backup  : satu kali snapshot + push.
- *   3. restore : satu kali restore dari GitHub. Default menolak saat
+ *   3. restore : satu kali restore dari repo tujuan. Default menolak saat
  *      OpenCode hidup dan menolak menimpa DB berisi tanpa --force.
  *      Dengan restartOpencode (tombol Restore di dashboard): snapshot
  *      disiapkan & diverifikasi dulu, salinan pre-restore dibuat, lalu
@@ -23,8 +25,9 @@
  *
  * Semua state/clone hidup di OPENCODE_BACKUP_DIR (default
  * /data/opencode-backup, volume persisten) — TIDAK PERNAH di repo
- * system-server, karena repo itu di-reset repo-sync.sh. Token GitHub
- * (GH_TOKEN) hanya lewat GIT_ASKPASS sesaat, tidak pernah ditulis ke
+ * system-server, karena repo itu di-reset repo-sync.sh. Token tujuan
+ * (HF_TOKEN dari env/file hf-token, atau GH_TOKEN untuk provider GitHub)
+ * hanya lewat GIT_ASKPASS sesaat, tidak pernah ditulis ke
  * remote URL/argv. Zero dependency: hanya Node.js stdlib + git + python3
  * (fallback node:sqlite) untuk snapshot SQLite.
  * ============================================================================ */
@@ -45,9 +48,11 @@ const CONTENT_TABLES = ['session', 'session_v2', 'message', 'session_message', '
 const BACKUP_README = `# Backup database OpenCode
 
 Repo ini berisi snapshot terbaru database OpenCode (file \`opencode.db.gz\` +
-\`manifest.json\`), ditulis otomatis oleh project \`opencode-backup\` di
-installasi system-server. Isinya bisa memuat isi sesi chat — repo ini
-PRIVAT dan tidak untuk dibagikan.
+\`manifest.json\`) — dan, bila provider-nya sama, profil Firefox ESR
+(\`firefox-profile.tar.gz\` dari project \`desktop\`) dalam satu commit
+rolling yang sama. Ditulis otomatis oleh project \`opencode-backup\` di
+installasi system-server. Isinya bisa memuat isi sesi chat dan data
+browser — repo ini PRIVAT dan tidak untuk dibagikan.
 
 Restore manual (OpenCode harus berhenti dulu):
 
@@ -187,6 +192,29 @@ function backupBranch() { return cfg('OPENCODE_BACKUP_BRANCH', 'main'); }
 function backupRolling() { return cfgBool('OPENCODE_BACKUP_ROLLING', true); }
 function backupAutoCreate() { return cfgBool('OPENCODE_BACKUP_AUTO_CREATE_REPO', true); }
 
+// Provider tujuan: 'huggingface' (default, sama dengan backup Firefox di
+// project desktop) atau 'github' (perilaku lama). Token HF dibaca dari
+// env HF_TOKEN, lalu file hf-token di OPENCODE_BACKUP_DIR, lalu file token
+// milik project desktop (/data/firefox-backup/hf-token) — satu token untuk
+// kedua backup, tidak pernah di-commit.
+function backupProvider() {
+  const v = String(cfg('OPENCODE_BACKUP_PROVIDER', 'huggingface')).trim().toLowerCase();
+  return v === 'github' ? 'github' : 'huggingface';
+}
+function hfTokenOC() {
+  if (process.env.HF_TOKEN) return process.env.HF_TOKEN.trim();
+  for (const f of [path.join(backupDir(), 'hf-token'), '/data/firefox-backup/hf-token']) {
+    try {
+      const t = fs.readFileSync(f, 'utf8').trim();
+      if (t) return t;
+    } catch {}
+  }
+  return '';
+}
+function backupApiToken() {
+  return backupProvider() === 'github' ? (process.env.GH_TOKEN || '') : hfTokenOC();
+}
+
 function backupIntervalSec() {
   const n = Number(cfg('OPENCODE_BACKUP_INTERVAL_SEC', '600'));
   if (!Number.isFinite(n) || n < 10) return 600;
@@ -243,13 +271,13 @@ function derivedOwner() {
   return _derivedOwner;
 }
 
-function apiRequest(method, apiPath, body) {
-  const token = process.env.GH_TOKEN || '';
+function apiRequest(method, apiPath, body, apiHostname = 'api.github.com') {
+  const token = backupApiToken();
   return new Promise((resolve, reject) => {
-    if (!token) { reject(new Error('GH_TOKEN kosong')); return; }
+    if (!token) { reject(new Error('token tujuan kosong (HF_TOKEN/file hf-token untuk Hugging Face, GH_TOKEN untuk GitHub)')); return; }
     const payload = body ? JSON.stringify(body) : null;
     const req = https.request({
-      hostname: 'api.github.com',
+      hostname: apiHostname,
       path: apiPath,
       method,
       headers: {
@@ -287,8 +315,42 @@ async function apiUserLogin() {
   return _apiLogin;
 }
 
+// Username Hugging Face dari token; token fine-grained scoped-repo bisa
+// ditolak whoami-v1 (401) padahal sah — fallback env HF_USERNAME, lalu
+// pemilik slug eksplisit di settings dipakai apa adanya oleh resolveTarget.
+let _hfUserOC;
+async function hfUserOC() {
+  if (_hfUserOC !== undefined) return _hfUserOC;
+  _hfUserOC = null;
+  if (process.env.HF_USERNAME) _hfUserOC = process.env.HF_USERNAME.trim() || null;
+  if (!_hfUserOC && hfTokenOC()) {
+    try {
+      const r = await apiRequest('GET', '/api/whoami-v1', null, 'huggingface.co');
+      if (r.status === 200 && r.json && r.json.name) _hfUserOC = r.json.name;
+    } catch {}
+  }
+  return _hfUserOC;
+}
+
 // Hasilkan { cloneUrl, slug|null, display }. slug hanya untuk URL github.com.
 async function resolveTarget() {
+  if (backupProvider() === 'huggingface') {
+    const raw0 = String(cfg('OPENCODE_BACKUP_REPO', '')).trim().replace(/\.git$/, '');
+    if (/^file:\/\//.test(raw0)) return { cloneUrl: raw0, slug: null, display: raw0 };
+    let slug = null;
+    const urlMatch = raw0.match(/huggingface\.co\/(?:datasets\/)?([^/]+\/[^/]+?)(?:\.git)?$/);
+    if (urlMatch) slug = urlMatch[1];
+    else if (raw0.includes('/')) slug = raw0.replace(/^hf:/, '');
+    else {
+      const owner = await hfUserOC();
+      const name = raw0 || 'backup';
+      if (!owner) {
+        throw new Error('username Hugging Face tidak diketahui (whoami ditolak token scoped) — isi OPENCODE_BACKUP_REPO dengan "<user>/backup" atau env HF_USERNAME');
+      }
+      slug = `${owner}/${name}`;
+    }
+    return { cloneUrl: `https://huggingface.co/datasets/${slug}.git`, slug, display: slug };
+  }
   const raw = cfg('OPENCODE_BACKUP_REPO', '');
   if (raw) {
     if (/^(https?:\/\/|ssh:\/\/|git@|file:\/\/)/.test(raw)) {
@@ -322,6 +384,14 @@ async function resolveTarget() {
 async function createRepo(slug) {
   const [owner, name] = String(slug).split('/');
   if (!name) throw new Error(`slug repo tidak valid: ${slug}`);
+  if (backupProvider() === 'huggingface') {
+    const r = await apiRequest('POST', '/api/repos/create', {
+      name: slug, type: 'dataset', private: true,
+    }, 'huggingface.co');
+    if (r.status === 200 || r.status === 201) { log(`repo dataset privat HF dibuat: ${slug}`); return true; }
+    if (r.status === 409 || /already exists/i.test(r.text || '')) { log(`repo HF ${slug} sudah ada (409) — lanjut memakai yang ada`); return true; }
+    throw new Error(`gagal membuat repo HF ${slug} via API (HTTP ${r.status}): ${tail(r.text, 2)}`);
+  }
   const body = {
     name,
     private: true,
@@ -352,15 +422,16 @@ async function createRepo(slug) {
 let _askpassFile = null;
 function gitEnv() {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-  if (!process.env.GH_TOKEN || process.env.GIT_ASKPASS) return env;
+  const token = backupApiToken();
+  if (!token || process.env.GIT_ASKPASS) return env;
   if (!_askpassFile) {
     try {
       _askpassFile = path.join(os.tmpdir(), `${PROJECT}-askpass-${process.pid}`);
       fs.writeFileSync(_askpassFile, [
         '#!/bin/sh',
         'case "$1" in',
-        "    *Username*) printf '%s\\n' 'x-access-token' ;;",
-        '    *Password*) printf \'%s\\n\' "$GH_TOKEN" ;;',
+        "    *Username*) printf '%s\\n' \"$BACKUP_GIT_USER\" ;;",
+        '    *Password*) printf \'%s\\n\' "$BACKUP_GIT_PASS" ;;',
         '    *) exit 1 ;;',
         'esac',
         '',
@@ -369,7 +440,9 @@ function gitEnv() {
   }
   if (_askpassFile) {
     env.GIT_ASKPASS = _askpassFile;
-    env.GH_TOKEN = process.env.GH_TOKEN;
+    // GitHub: user x-access-token; Hugging Face: user "oauth2" + token HF.
+    env.BACKUP_GIT_USER = backupProvider() === 'huggingface' ? 'oauth2' : 'x-access-token';
+    env.BACKUP_GIT_PASS = token;
   }
   return env;
 }
@@ -415,7 +488,41 @@ async function remoteBranchExists(dir, branch) {
 
 // Siapkan clone lokal yang sinkron dengan branch remote terbaru.
 // Mengembalikan { dir, hasRemoteBranch, hasHead }.
+// HF menolak file >10MiB di git biasa; snapshot yang sama repo-nya dengan
+// profil Firefox (40MB+) wajib Git LFS — dan opencode.db.gz ikut
+// di-track LFS supaya tetap aman saat DB tumbuh melewati 10MiB.
+async function ensureGitLfsOC() {
+  if (backupProvider() !== 'huggingface') return;
+  const v = await execAsync('git', ['lfs', 'version'], { timeoutMs: 30000 }).catch(() => ({ code: -1 }));
+  if (v && v.code === 0) return;
+  if (!cfgBool('OPENCODE_BACKUP_AUTO_INSTALL', true)) {
+    throw new Error('git-lfs belum terpasang dan OPENCODE_BACKUP_AUTO_INSTALL=0 — snapshot Hugging Face butuh git-lfs');
+  }
+  log('memasang git-lfs via apt-get (sekali per container)...');
+  const up = await execAsync('apt-get', ['update'], { env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 }).catch((e) => ({ code: -1, stderr: String(e) }));
+  if (!up || up.code !== 0) throw new Error('apt-get update (git-lfs) gagal');
+  const ins = await execAsync('apt-get', ['install', '-y', '--no-install-recommends', 'git-lfs'],
+    { env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 }).catch((e) => ({ code: -1, stderr: String(e) }));
+  if (!ins || ins.code !== 0) throw new Error('apt-get install git-lfs gagal');
+}
+
+function ensureGitAttributesOC(dir) {
+  const lines = [
+    'firefox-profile.tar.gz filter=lfs diff=lfs merge=lfs -text',
+    'opencode.db.gz filter=lfs diff=lfs merge=lfs -text',
+  ];
+  const p = path.join(dir, '.gitattributes');
+  let content = '';
+  try { content = fs.readFileSync(p, 'utf8'); } catch {}
+  const have = new Set(content.split(/\r?\n/));
+  const missing = lines.filter((l) => !have.has(l));
+  if (!missing.length) return;
+  const sep = content && !content.endsWith('\n') ? '\n' : '';
+  fs.writeFileSync(p, `${content}${sep}${missing.join('\n')}\n`);
+}
+
 async function prepareClone(target) {
+  await ensureGitLfsOC();
   const dir = repoDir();
   fs.mkdirSync(backupDir(), { recursive: true });
   const branch = backupBranch();
@@ -431,7 +538,7 @@ async function prepareClone(target) {
 
   if (!fs.existsSync(path.join(dir, '.git'))) {
     let r = await git(['clone', '--quiet', target.cloneUrl, dir], { timeoutMs: 120000 });
-    if (r.code !== 0 && backupAutoCreate() && target.slug && process.env.GH_TOKEN) {
+    if (r.code !== 0 && backupAutoCreate() && target.slug && backupApiToken()) {
       log(`clone gagal (${tail(r.stderr)}); mencoba membuat repo ${target.slug} via API...`);
       await createRepo(target.slug);
       r = await git(['clone', '--quiet', target.cloneUrl, dir], { timeoutMs: 120000 });
@@ -439,11 +546,16 @@ async function prepareClone(target) {
     if (r.code !== 0) {
       throw new Error(
         `gagal clone ${target.display}: ${tail(r.stderr)} ` +
-        `(pastikan repo ada & GH_TOKEN punya akses, atau set OPENCODE_BACKUP_REPO)`);
+        `(pastikan repo ada & token tujuan punya akses — HF_TOKEN/GH_TOKEN — atau set OPENCODE_BACKUP_REPO)`);
     }
   }
 
   await ensureLocalGitIdentity(dir);
+
+  if (backupProvider() === 'huggingface') {
+    const lfs = await git(['lfs', 'install', '--local'], { cwd: dir, timeoutMs: 60000 });
+    if (lfs.code !== 0) throw new Error(`git lfs install --local gagal: ${tail(lfs.stderr)}`);
+  }
 
   const hasRemote = await remoteBranchExists(dir, branch);
   if (hasRemote) {
@@ -460,6 +572,14 @@ async function prepareClone(target) {
     await git(['symbolic-ref', 'HEAD', `refs/heads/${branch}`], { cwd: dir });
   }
 
+  if (backupProvider() === 'huggingface' && hasRemote) {
+    // Pastikan opencode.db.gz di worktree adalah file asli (bukan pointer
+    // LFS) — penting untuk jalur restore. Objek LFS Firefox sengaja
+    // tidak di-pull di sini (tidak berubah oleh snapshot DB).
+    const pull = await git(['lfs', 'pull', '--include=opencode.db.gz'], { cwd: dir, timeoutMs: 300000 });
+    if (pull.code !== 0) throw new Error(`git lfs pull opencode.db.gz gagal: ${tail(pull.stderr)}`);
+  }
+
   const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: dir });
   return { dir, hasRemoteBranch: hasRemote, hasHead: head.code === 0 };
 }
@@ -468,6 +588,7 @@ function writeBackupFiles(dir, gzPath, manifest) {
   fs.copyFileSync(gzPath, path.join(dir, 'opencode.db.gz'));
   fs.writeFileSync(path.join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
   fs.writeFileSync(path.join(dir, 'BACKUP-README.md'), BACKUP_README);
+  if (backupProvider() === 'huggingface') ensureGitAttributesOC(dir);
 }
 
 async function commitAndPush(dir, sha, rolling) {
@@ -475,7 +596,9 @@ async function commitAndPush(dir, sha, rolling) {
   const msg = `${MARKER} ${nowIso()} sha256:${sha.slice(0, 12)}`;
 
   const attempt = async (forceAmend) => {
-    await git(['add', '--', 'opencode.db.gz', 'manifest.json', 'BACKUP-README.md'], { cwd: dir });
+    const addFiles = ['opencode.db.gz', 'manifest.json', 'BACKUP-README.md'];
+    if (backupProvider() === 'huggingface') addFiles.push('.gitattributes');
+    await git(['add', '--', ...addFiles], { cwd: dir });
     const st = await git(['status', '--porcelain'], { cwd: dir });
     if (!st.stdout.trim()) return { pushed: false, unchanged: true };
 
@@ -1250,7 +1373,7 @@ async function busy(btn, fn){
 document.getElementById('btnStatus').onclick = (e)=>busy(e.target, ()=>call('GET','status'));
 document.getElementById('btnBackup').onclick = (e)=>busy(e.target, ()=>call('POST','backup',{}));
 document.getElementById('btnRestore').onclick = (e)=>{
-  if(!confirm('Restore snapshot GitHub ke database OpenCode? OpenCode akan berhenti sesaat lalu nyala lagi otomatis (container & project lain tetap hidup; sesi/terminal yang sedang aktif di OpenCode terputus). Database saat ini disimpan dulu di pre-restore/.')) return;
+  if(!confirm('Restore snapshot dari repo backup ke database OpenCode? OpenCode akan berhenti sesaat lalu nyala lagi otomatis (container & project lain tetap hidup; sesi/terminal yang sedang aktif di OpenCode terputus). Database saat ini disimpan dulu di pre-restore/.')) return;
   busy(e.target, ()=>call('POST','restore',{force:true, restartOpencode:true}));
 };
 </script>
@@ -1265,6 +1388,7 @@ async function statusPayload() {
     project: PROJECT,
     enabled: backupEnabled(),
     config: {
+      provider: backupProvider(),
       repo: target.display,
       branch: backupBranch(),
       rolling: backupRolling(),
@@ -1358,7 +1482,7 @@ async function startServer() {
     server.listen(port, '0.0.0.0', resolve);
   });
   log(`listen http://0.0.0.0:${port}/ (route /${PROJECT}/ via front-proxy)`);
-  log(`target GitHub: ${(await resolveTarget()).display} branch=${backupBranch()} rolling=${backupRolling()} interval=${backupIntervalSec()}s`);
+  log(`target ${backupProvider()}: ${(await resolveTarget()).display} branch=${backupBranch()} rolling=${backupRolling()} interval=${backupIntervalSec()}s`);
 
   await startupRestoreCheck();
   if (backupEnabled()) {

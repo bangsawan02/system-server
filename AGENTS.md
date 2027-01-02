@@ -65,8 +65,9 @@ npm run logs -- pingy          # lihat log proyek
   membawa `?path=desktop/websockify` — wrapper yang menanamkannya saat
   redirect dari `/desktop/` dan `/vnc.html`; jangan "perbaiki" dengan
   mengubah front-proxy.
-- Backup DB OpenCode ke GitHub ditangani project `opencode-backup`
-  (snapshot online berkala ke repo privat terpisah di clone
+- Backup DB OpenCode ditangani project `opencode-backup`
+  (snapshot online berkala ke dataset repo privat HF `backup` — repo
+  yang sama dengan backup profil Firefox — clone di
   `/data/opencode-backup`, **bukan** ke repo ini — repo ini di-reset-hard
   saat sync). Restore lewat tombol di dashboard project itu
   (siklus berhenti-start proses OpenCode saja; container tidak restart)

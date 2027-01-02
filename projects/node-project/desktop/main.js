@@ -868,15 +868,22 @@ async function ensureGitLfs() {
 }
 
 function ensureGitAttributes(dir) {
-  // Tambahkan pola LFS untuk tarball snapshot TANPA menimpa
+  // Tambahkan pola LFS untuk kedua file snapshot TANPA menimpa
   // .gitattributes bawaan repo HF (60 baris pola ekstensi umum).
-  const line = 'firefox-profile.tar.gz filter=lfs diff=lfs merge=lfs -text';
+  // opencode.db.gz ikut di-track agar tidak mentok batas 10MiB HF
+  // saat DB tumbuh (repo ini dibagi dengan project opencode-backup).
+  const lines = [
+    'firefox-profile.tar.gz filter=lfs diff=lfs merge=lfs -text',
+    'opencode.db.gz filter=lfs diff=lfs merge=lfs -text',
+  ];
   const p = path.join(dir, '.gitattributes');
   let content = '';
   try { content = fs.readFileSync(p, 'utf8'); } catch {}
-  if (content.split(/\r?\n/).includes(line)) return;
+  const have = new Set(content.split(/\r?\n/));
+  const missing = lines.filter((l) => !have.has(l));
+  if (!missing.length) return;
   const sep = content && !content.endsWith('\n') ? '\n' : '';
-  fs.writeFileSync(p, `${content}${sep}${line}\n`);
+  fs.writeFileSync(p, `${content}${sep}${missing.join('\n')}\n`);
 }
 
 async function prepareFFClone(target) {
