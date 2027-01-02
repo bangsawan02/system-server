@@ -18,7 +18,22 @@ set -u
 [ "$#" -gt 0 ] && exec "$@"
 
 TOKEN_FILE="${TOKEN_FILE:-/data/server-token}"
-. /app/repo-sync.sh
+if [ -f "${SYSTEM_REPO_DIR:-/workspace/system-server-repo}/repo-sync.sh" ]; then
+  . "${SYSTEM_REPO_DIR:-/workspace/system-server-repo}/repo-sync.sh"
+else
+  . /app/repo-sync.sh
+fi
+
+SUPERVISOR_LAUNCHER="/tmp/system-server-run-supervisor.sh"
+cat > "$SUPERVISOR_LAUNCHER" <<'LAUNCHER_EOF'
+#!/usr/bin/env bash
+_repo_sup="${SYSTEM_REPO_DIR:-/workspace/system-server-repo}/supervisor.sh"
+if [ -f "$_repo_sup" ]; then
+  exec bash "$_repo_sup" "$@"
+fi
+exec bash /app/supervisor.sh "$@"
+LAUNCHER_EOF
+chmod 755 "$SUPERVISOR_LAUNCHER" 2>/dev/null || true
 
 # --- 1) Token ---------------------------------------------------------------
 if [ -z "${SERVER_TOKEN:-}" ]; then
@@ -407,8 +422,17 @@ pid_is_alive() {
 trap '' HUP
 trap graceful_shutdown TERM INT
 
+resolve_nvidia_key() {
+  if [ -n "${NVIDIA_API_KEY:-}" ]; then printf '%s' "$NVIDIA_API_KEY"; return 0; fi
+  if [ -n "${NVIDIA_TOKEN:-}" ]; then printf '%s' "$NVIDIA_TOKEN"; return 0; fi
+  local tf="$OPENCODE_HOME/nvidia-token"
+  if [ -s "$tf" ]; then tr -d '\r\n' < "$tf"; return 0; fi
+  return 1
+}
+
 ensure_opencode_nvidia_auth() {
-  local nvidia_key="${NVIDIA_API_KEY:-${NVIDIA_TOKEN:-}}"
+  local nvidia_key
+  nvidia_key="$(resolve_nvidia_key 2>/dev/null || true)"
   [ -n "$nvidia_key" ] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
   local auth_file="$OPENCODE_STATE_DIR/auth.json"
@@ -502,7 +526,8 @@ start_opencode() {
     "XDG_CACHE_HOME=$OPENCODE_CACHE_DIR"
     "OPENCODE_SERVER_PASSWORD=$OPENCODE_PASSWORD"
   )
-  local nvidia_key="${NVIDIA_API_KEY:-${NVIDIA_TOKEN:-}}"
+  local nvidia_key
+  nvidia_key="$(resolve_nvidia_key 2>/dev/null || true)"
   if [ -n "$nvidia_key" ]; then
     oc_env+=("NVIDIA_API_KEY=$nvidia_key")
   fi
@@ -597,7 +622,7 @@ fi
 echo "[entrypoint] Sync $SYSTEM_REPO_URL ($SYSTEM_REPO_BRANCH) ..."
 if repo_sync_repository "$SYSTEM_REPO_BRANCH" 0; then
   echo "[entrypoint] Repo sync berhasil di $REPO_SYNC_HEAD"
-  /app/supervisor.sh --auto-run-projects
+  "$SUPERVISOR_LAUNCHER" --auto-run-projects
 else
   echo "[entrypoint] PERINGATAN: repo sync gagal: $REPO_SYNC_ERROR" >&2
 fi
@@ -713,7 +738,7 @@ if [ "${AUTO_SYNC_ENABLED:-1}" = "1" ]; then
       old="$(cat "$head_file" 2>/dev/null || echo '')"
       if [ "$head" != "$old" ]; then
         echo "[auto-sync] repo berubah ($head), menjalankan project baru"
-        if /app/supervisor.sh --auto-run-projects; then
+        if "$SUPERVISOR_LAUNCHER" --auto-run-projects; then
           printf '%s' "$head" > "$head_file"
         else
           echo "[auto-sync] PERINGATAN: auto-run gagal — head tidak dicatat, ditry lagi siklus berikutnya" >&2
@@ -727,7 +752,7 @@ fi
 # --- 8) Jalankan supervisor.sh lewat socat di port internal (diawasi) ----------
 start_socat() {
   socat "TCP-LISTEN:${SYSTEM_PORT:-8001},bind=127.0.0.1,fork,reuseaddr" \
-      EXEC:/app/supervisor.sh &
+      "EXEC:$SUPERVISOR_LAUNCHER" &
   SOCAT_PID=$!
 }
 echo "[entrypoint] Menjalankan supervisor.sh via socat di port internal ${SYSTEM_PORT:-8001} (diawasi)"
@@ -775,10 +800,10 @@ while true; do
   for _pf in "$SYSTEM_REPO_DIR/.system-server/pids/projects-node%2Dproject.pid" "$SYSTEM_REPO_DIR/.system-server/pids/projects-node-project.pid"; do
     if [ -f "$_pf" ]; then SUP_PID="$(awk '{print $1}' "$_pf" 2>/dev/null)"; break; fi
   done
-  if [ -z "$SUP_PID" ] || ! kill -0 "$SUP_PID" 2>/dev/null; then
+  if [ -z "$SUP_PID" ] || ! pid_is_alive "$SUP_PID"; then
     if [ "$(date +%s)" -ge "$SUP_RETRY_AT" ]; then
       echo "[entrypoint] supervisor node-project tidak berjalan, mencoba start ulang ..."
-      /app/supervisor.sh --auto-run-projects || true
+      "$SUPERVISOR_LAUNCHER" --auto-run-projects || true
       SUP_RETRY_AT=$(( $(date +%s) + 30 ))
     fi
   fi

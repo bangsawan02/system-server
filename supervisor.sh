@@ -22,7 +22,11 @@ case "$AUTH_SCOPE" in all|dashboard) ;; *) AUTH_SCOPE=dashboard;; esac
 RUNTIME_AUTO_INSTALL="${RUNTIME_AUTO_INSTALL:-1}"
 ALLOW_PACKAGE_INSTALL="${ALLOW_PACKAGE_INSTALL:-1}"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-/data/toolchains}"
-. /app/repo-sync.sh
+if [ -f "${SYSTEM_REPO_DIR:-/workspace/system-server-repo}/repo-sync.sh" ]; then
+    . "${SYSTEM_REPO_DIR:-/workspace/system-server-repo}/repo-sync.sh"
+else
+    . /app/repo-sync.sh
+fi
 MAX_BODY_MB="${MAX_BODY_MB:-64}"
 MAX_OUTPUT_CHARS="${MAX_OUTPUT_CHARS:-200000}"
 case "$PORT" in ''|*[!0-9]*) PORT=8000;; esac

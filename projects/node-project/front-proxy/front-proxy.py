@@ -56,6 +56,7 @@ PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
 XRAY_PORT = int(os.environ.get("XRAY_PORT", "443"))
 MAX_BODY = int(os.environ.get("FRONT_MAX_BODY_MB", "64")) * 1024 * 1024
 ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes/routes.json")
+FRONT_PROXY_CONFIG = os.environ.get("FRONT_PROXY_CONFIG", "/data/container-runtime/front-proxy.json")
 XRAY_DATA_DIR = os.environ.get("XRAY_DATA_DIR", "/data/xray")
 XRAY_CLIENT_FILE = os.path.join(XRAY_DATA_DIR, "client.txt")
 XRAY_CLIENT_HOST = os.environ.get("XRAY_CLIENT_HOST", "").strip()
@@ -101,6 +102,68 @@ def _parse_project_host_map(raw):
 OPENCODE_HOSTS = _parse_host_set(os.environ.get("OPENCODE_HOSTS", ""))
 HOME_HOSTS = _parse_host_set(os.environ.get("HOME_HOSTS", ""))
 PROJECT_HOST_MAP = _parse_project_host_map(os.environ.get("PROJECT_HOST_MAP", ""))
+_runtime_cfg_cache = {"mtime": None, "data": None}
+
+
+def _load_runtime_cfg():
+    """Baca override runtime dari FRONT_PROXY_CONFIG (auto-reload saat mtime berubah)."""
+    try:
+        st = os.stat(FRONT_PROXY_CONFIG)
+        mtime = st.st_mtime_ns
+    except OSError:
+        _runtime_cfg_cache["mtime"] = None
+        _runtime_cfg_cache["data"] = None
+        return {}
+    if _runtime_cfg_cache["mtime"] == mtime and isinstance(_runtime_cfg_cache["data"], dict):
+        return _runtime_cfg_cache["data"]
+    try:
+        with open(FRONT_PROXY_CONFIG, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _runtime_cfg_cache["mtime"] = mtime
+            _runtime_cfg_cache["data"] = data
+            return data
+    except Exception:
+        pass
+    return _runtime_cfg_cache["data"] if isinstance(_runtime_cfg_cache["data"], dict) else {}
+
+
+def _effective_opencode_hosts():
+    rc = _load_runtime_cfg()
+    raw = rc.get("OPENCODE_HOSTS")
+    if isinstance(raw, list):
+        return _parse_host_set(",".join(str(x) for x in raw))
+    if isinstance(raw, str) and raw.strip():
+        return _parse_host_set(raw)
+    return OPENCODE_HOSTS
+
+
+def _effective_home_hosts():
+    rc = _load_runtime_cfg()
+    raw = rc.get("HOME_HOSTS")
+    if isinstance(raw, list):
+        return _parse_host_set(",".join(str(x) for x in raw))
+    if isinstance(raw, str) and raw.strip():
+        return _parse_host_set(raw)
+    return HOME_HOSTS
+
+
+def _effective_project_host_map():
+    rc = _load_runtime_cfg()
+    raw = rc.get("PROJECT_HOST_MAP")
+    if isinstance(raw, dict):
+        return _parse_project_host_map(json.dumps(raw))
+    if isinstance(raw, str) and raw.strip():
+        return _parse_project_host_map(raw)
+    return PROJECT_HOST_MAP
+
+
+def _effective_xray_client_host():
+    rc = _load_runtime_cfg()
+    raw = rc.get("XRAY_CLIENT_HOST")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return XRAY_CLIENT_HOST
 
 
 def _request_host(headers):
@@ -248,8 +311,9 @@ def _read_xray_client_info():
 
     m = _VLESS_RE.search(text)
     uri = m.group(0) if m else ""
-    if uri and "<SERVER_IP_OR_DOMAIN>" in uri and XRAY_CLIENT_HOST:
-        host_val = f"[{XRAY_CLIENT_HOST}]" if (":" in XRAY_CLIENT_HOST and not XRAY_CLIENT_HOST.startswith("[")) else XRAY_CLIENT_HOST
+    _xray_host = _effective_xray_client_host()
+    if uri and "<SERVER_IP_OR_DOMAIN>" in uri and _xray_host:
+        host_val = f"[{_xray_host}]" if (":" in _xray_host and not _xray_host.startswith("[")) else _xray_host
         uri = uri.replace("<SERVER_IP_OR_DOMAIN>", host_val)
 
     fields = {}
@@ -664,7 +728,7 @@ class Handler(BaseHTTPRequestHandler):
         _req_host = _request_host(self.headers)
         # Subdomain khusus OpenCode (mis. oc.domain.com): semua path diteruskan
         # langsung ke gateway OpenCode di root "/" tanpa rewrite pathname.
-        if _req_host and _req_host in OPENCODE_HOSTS and _req_host not in HOME_HOSTS:
+        if _req_host and _req_host in _effective_opencode_hosts() and _req_host not in _effective_home_hosts():
             _q = ("?" + _parsed.query) if _parsed.query else ""
             if _pth == "/healthz":
                 self._proxy(SYSTEM_PORT, header_timeout=None)
@@ -679,8 +743,9 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy(GATEWAY_PORT, extra_headers=[("X-OpenCode-Subdomain", "1")])
             return
         # Subdomain khusus proyek (mis. pingy.domain.com -> /pingy).
-        if _req_host and _req_host in PROJECT_HOST_MAP and _pth != "/healthz":
-            _mapped_route = PROJECT_HOST_MAP[_req_host]
+        _proj_host_map = _effective_project_host_map()
+        if _req_host and _req_host in _proj_host_map and _pth != "/healthz":
+            _mapped_route = _proj_host_map[_req_host]
             _mapped_port = _routes.get(_mapped_route)
             if _mapped_port:
                 self._proxy(_mapped_port)

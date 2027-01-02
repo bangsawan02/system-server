@@ -48,7 +48,7 @@ services:
       SERVER_TOKEN: "${SERVER_TOKEN:-}"
       ALLOW_NO_AUTH: "0"
       # dashboard = login gate hanya di rute "/", all = semua route butuh token.
-      AUTH_SCOPE: "${AUTH_SCOPE:-dashboard}"
+      AUTH_SCOPE: "${AUTH_SCOPE:-all}"
       PORT: "8000"
       HOST: "0.0.0.0"
       WORKSPACE_DIR: "/workspace"
@@ -99,6 +99,28 @@ services:
       # Front-proxy native langsung melayani port publish saat boot.
       ENABLE_FRONT_PROXY_NATIVE: "${ENABLE_FRONT_PROXY_NATIVE:-1}"
       MIN_MEM_MB: "1024"
+      # Auth OpenCode NVIDIA NIM (opsional; fallback file /data/opencode/nvidia-token).
+      NVIDIA_TOKEN: "${NVIDIA_TOKEN:-}"
+      # Backup HF dataset untuk opencode-backup & desktop Firefox (opsional).
+      HF_TOKEN: "${HF_TOKEN:-}"
+      HF_USERNAME: "${HF_USERNAME:-}"
+      OPENCODE_BACKUP_PROVIDER: "${OPENCODE_BACKUP_PROVIDER:-huggingface}"
+      OPENCODE_BACKUP_BRANCH: "${OPENCODE_BACKUP_BRANCH:-main}"
+      OPENCODE_BACKUP_ROLLING: "${OPENCODE_BACKUP_ROLLING:-1}"
+      OPENCODE_BACKUP_AUTO_CREATE_REPO: "${OPENCODE_BACKUP_AUTO_CREATE_REPO:-1}"
+      FIREFOX_BACKUP_ENABLED: "${FIREFOX_BACKUP_ENABLED:-1}"
+      FIREFOX_BACKUP_PROVIDER: "${FIREFOX_BACKUP_PROVIDER:-huggingface}"
+      FIREFOX_BACKUP_INTERVAL_SEC: "${FIREFOX_BACKUP_INTERVAL_SEC:-600}"
+      FIREFOX_BACKUP_REPO: "${FIREFOX_BACKUP_REPO:-}"
+      FIREFOX_BACKUP_DIR: "${FIREFOX_BACKUP_DIR:-/data/firefox-backup}"
+      # Host publik Xray (opsional; override runtime juga bisa lewat /data/container-runtime/front-proxy.json).
+      XRAY_CLIENT_HOST: "${XRAY_CLIENT_HOST:-}"
+      # GitHub webhook sync instan (opsional).
+      GITHUB_WEBHOOK_SECRET: "${GITHUB_WEBHOOK_SECRET:-}"
+      # Routing subdomain opsional (atau runtime via /data/container-runtime/front-proxy.json).
+      OPENCODE_HOSTS: "${OPENCODE_HOSTS:-}"
+      HOME_HOSTS: "${HOME_HOSTS:-}"
+      PROJECT_HOST_MAP: "${PROJECT_HOST_MAP:-}"
 
     volumes:
       - ./workspace-data:/workspace
