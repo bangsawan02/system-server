@@ -22,7 +22,7 @@ proxy kecil ini duduk di PORT:
 Subdomain opsional (via header Host/X-Forwarded-Host):
   OPENCODE_HOSTS=oc.domain.com     -> seluruh host ke OpenCode native di "/"
   HOME_HOSTS=app.domain.com        -> pastikan host selalu ke home/system
-  PROJECT_HOST_MAP=pingy.domain.com=/pingy,desk.domain.com=/desktop
+  PROJECT_HOST_MAP=pingy.domain.com=/pingy  (catatan: desktop KasmVNC tetap di subpath /desktop/)
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
 user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
 browser tanpa token query. Rute system-server tetap dicek token oleh
@@ -109,7 +109,7 @@ UPSTREAM_PREFIXES = (
 REQ_DROP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade", "host",
-    "content-length",
+    "content-length", "x-opencode-subdomain",
 }
 RESP_DROP = {"connection", "keep-alive", "transfer-encoding"}
 

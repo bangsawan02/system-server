@@ -690,7 +690,7 @@ handle() {
             send_error 401 "token tidak valid / tidak diberikan"; exit 0
         fi
     fi
-    if [ "$METHOD" = "POST" ] && [ "$REQ_PATH" != "/files/upload" ] && [ "$REQ_PATH" != "/login" ] && [ -n "$BODY" ]; then
+    if [ "$METHOD" = "POST" ] && [ "$REQ_PATH" != "/files/upload" ] && [ "$REQ_PATH" != "/login" ] && [ "$REQ_PATH" != "/repo/webhook" ] && [ -n "$BODY" ]; then
         printf '%s' "$BODY" | jq -e 'type == "object"' >/dev/null 2>&1 || { send_error 400 "body harus JSON object yang valid"; exit 0; }
     fi
 
@@ -943,7 +943,29 @@ PYHMAC
                     if [ "$ev" != "push" ]; then
                         send_json 200 "$(jq -cn --arg ev "$ev" '{ok:true,ignored:true,event:$ev}')"; exit 0
                     fi
-                    ref="$(json_get '"ref"' "")"
+                    local ctype
+                    ctype="$(get_header_val 'Content-Type')"
+                    ref="$(python3 - "$body_file" "$ctype" <<'PYREF'
+import json, sys, urllib.parse
+path, ctype = sys.argv[1], sys.argv[2].lower()
+raw = open(path, "rb").read().decode("utf-8", errors="replace").strip()
+data = None
+if "application/x-www-form-urlencoded" in ctype or raw.startswith("payload="):
+    qs = urllib.parse.parse_qs(raw, keep_blank_values=True)
+    if "payload" in qs and qs["payload"]:
+        try:
+            data = json.loads(qs["payload"][0])
+        except Exception:
+            data = None
+elif raw:
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = None
+if isinstance(data, dict) and isinstance(data.get("ref"), str):
+    print(data["ref"])
+PYREF
+                    )"
                     target_ref="refs/heads/${SYSTEM_REPO_BRANCH}"
                     if [ -n "$ref" ] && [ "$ref" != "$target_ref" ]; then
                         send_json 200 "$(jq -cn --arg ref "$ref" --arg expected "$target_ref" '{ok:true,ignored:true,event:"push",ref:$ref,expected:$expected}')"; exit 0
@@ -951,13 +973,14 @@ PYHMAC
                     if ! repo_sync_repository "$SYSTEM_REPO_BRANCH" 0; then
                         send_error 502 "$REPO_SYNC_ERROR"; exit 0
                     fi
-                    local auto_ok="true"
-                    if auto_run_projects >&2; then
-                        printf '%s' "$REPO_SYNC_HEAD" > /data/.system-server-sync-head 2>/dev/null || true
-                    else
-                        auto_ok="false"
-                    fi
-                    send_json 200 "$(jq -cn --arg branch "$SYSTEM_REPO_BRANCH" --arg head "$REPO_SYNC_HEAD" --argjson auto_run "$auto_ok" '{ok:true,event:"push",branch:$branch,head:$head,auto_run:$auto_run}')";;
+                    local wh_log="${CONTAINER_STATE_DIR:-/data/container-runtime}/logs/webhook-autorun.log"
+                    mkdir -p "$(dirname "$wh_log")" 2>/dev/null || true
+                    (
+                        if auto_run_projects; then
+                            printf '%s' "$REPO_SYNC_HEAD" > /data/.system-server-sync-head 2>/dev/null || true
+                        fi
+                    ) </dev/null >>"$wh_log" 2>&1 &
+                    send_json 200 "$(jq -cn --arg branch "$SYSTEM_REPO_BRANCH" --arg head "$REPO_SYNC_HEAD" '{ok:true,event:"push",branch:$branch,head:$head,queued:true}')";;
                 /repo/run)
                     local p c m ti rc repo_canon
                     p="$(json_get '"project"' "")"; [ -n "$p" ] || { send_error 400 "field 'project' wajib diisi"; exit 0; }

@@ -128,11 +128,21 @@ function isPidAlive(pid) {
   }
 }
 
+function pidCmdlineIncludes(pid, needle) {
+  if (!isPidAlive(pid)) return false;
+  try {
+    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    return cmd.includes(needle);
+  } catch {
+    return false;
+  }
+}
+
 function readManagerPid() {
   try {
     const raw = fs.readFileSync(MANAGER_PID_FILE, 'utf8').trim();
     const pid = Number.parseInt(raw, 10);
-    if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) return pid;
+    if (Number.isInteger(pid) && pid > 0 && pidCmdlineIncludes(pid, 'manager.js')) return pid;
   } catch {}
   return 0;
 }

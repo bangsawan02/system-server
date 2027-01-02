@@ -297,16 +297,21 @@ document.getElementById("runBtn").onclick = async () => {
     }
     lines.push("Sinkron OK (head " + (s.json.head || "-") + ")");
     if (isContainer) {
-      lines.push("2. Reload/restart supervisor (/repo/stop)...");
+      lines.push("2. Reload manager (/__home/reload) tanpa mematikan home/OpenCode...");
       show();
-      const stop = await postJson("/repo/stop", {project});
-      lines.push("Stop supervisor: HTTP " + stop.status + " " + stop.text);
-      if (stop.status !== 200 && stop.status !== 404) {
-        lines.push("", "Restart dibatalkan: stop gagal.");
+      const rel = await postJson("/__home/reload", {});
+      lines.push("Reload manager: HTTP " + rel.status + " " + rel.text);
+      if (rel.ok) {
+        show();
+        setTimeout(fetchStatus, 1800);
+        return;
+      }
+      if (rel.status !== 503) {
+        lines.push("", "Reload gagal; manager tidak dihentikan.");
         show();
         return;
       }
-      lines.push("3. Menjalankan supervisor (/repo/run)...");
+      lines.push("3. Manager belum berjalan, memulai via /repo/run...");
     } else {
       lines.push("2. Menjalankan project (/repo/run)...");
     }
