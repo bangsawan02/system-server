@@ -15,7 +15,8 @@ proxy kecil ini duduk di PORT:
                           -> gateway 127.0.0.1:5055
   - route project node-project (/pingy, /desktop, /client-xray, dst.)
                           -> port proyek ybs dari ROUTES_FILE (prefix di-strip)
-  - /xray, /xray/ (GET)   -> halaman info cara pakai Xray (statis, tanpa secret)
+  - /xray, /xray/ (GET)   -> info Xray + URL vless:// lengkap (wajib auth)
+  - /xray/uri (GET)       -> teks polos URL vless:// lengkap (wajib auth)
   - path system (/info, /files/*, /repo/*, /login, /logout, /healthz, dst.)
                           -> system-server 8001
   - selain itu            -> proyek home (jika routes.json["/"] aktif), else 404
@@ -35,6 +36,9 @@ Env: FRONT_PORT (default $PORT/8000), SYSTEM_PORT (default 8001),
 """
 
 import gzip
+import hashlib
+import hmac
+import html
 import http.client
 import json
 import zlib
@@ -52,6 +56,11 @@ PINGY_PORT = int(os.environ.get("PINGY_PORT", "5056"))
 XRAY_PORT = int(os.environ.get("XRAY_PORT", "443"))
 MAX_BODY = int(os.environ.get("FRONT_MAX_BODY_MB", "64")) * 1024 * 1024
 ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/container-runtime/routes/routes.json")
+XRAY_DATA_DIR = os.environ.get("XRAY_DATA_DIR", "/data/xray")
+XRAY_CLIENT_FILE = os.path.join(XRAY_DATA_DIR, "client.txt")
+XRAY_CLIENT_HOST = os.environ.get("XRAY_CLIENT_HOST", "").strip()
+TOKEN_FILE = os.environ.get("TOKEN_FILE", "/data/server-token")
+ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "0") == "1"
 
 
 def _parse_host_set(raw):
@@ -184,36 +193,203 @@ def _match_project_route(path):
     return None
 
 
-XRAY_INFO_PAGE = """<!doctype html>
+def _get_server_token():
+    tok = (os.environ.get("SERVER_TOKEN") or "").strip()
+    if tok:
+        return tok
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _parse_cookies(header):
+    out = {}
+    for part in (header or "").split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _is_system_authed(headers):
+    if ALLOW_NO_AUTH:
+        return True
+    token = _get_server_token()
+    if not token:
+        return False
+    auth = (headers.get("Authorization") or "").strip()
+    if auth:
+        candidate = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
+        if candidate and hmac.compare_digest(candidate, token):
+            return True
+    xat = (headers.get("X-Access-Token") or "").strip()
+    if xat and hmac.compare_digest(xat, token):
+        return True
+    sess = _parse_cookies(headers.get("Cookie") or "").get("ss_session", "")
+    if sess:
+        expected = hashlib.sha256(f"system-server-session:v1:{token}".encode("utf-8")).hexdigest()
+        if hmac.compare_digest(sess, expected):
+            return True
+    return False
+
+
+_VLESS_RE = re.compile(r"vless://(?:<SERVER_IP_OR_DOMAIN>|[^\s\"'<>])+")
+
+
+def _read_xray_client_info():
+    try:
+        with open(XRAY_CLIENT_FILE, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {"exists": False, "uri": "", "placeholder": False, "fields": {}, "path": XRAY_CLIENT_FILE}
+
+    m = _VLESS_RE.search(text)
+    uri = m.group(0) if m else ""
+    if uri and "<SERVER_IP_OR_DOMAIN>" in uri and XRAY_CLIENT_HOST:
+        host_val = f"[{XRAY_CLIENT_HOST}]" if (":" in XRAY_CLIENT_HOST and not XRAY_CLIENT_HOST.startswith("[")) else XRAY_CLIENT_HOST
+        uri = uri.replace("<SERVER_IP_OR_DOMAIN>", host_val)
+
+    fields = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if k in ("UUID", "PublicKey (pbk)", "ShortId (sid)", "SNI", "Port", "Flow") and v:
+            fields[k] = v
+
+    return {
+        "exists": True,
+        "uri": uri,
+        "placeholder": "<SERVER_IP_OR_DOMAIN>" in uri,
+        "fields": fields,
+        "path": XRAY_CLIENT_FILE,
+    }
+
+
+def _render_xray_page(authed):
+    port_esc = html.escape(str(XRAY_PORT))
+    if not authed:
+        top_card = (
+            '<div class="card warn"><h2>Login diperlukan untuk melihat URL VLESS lengkap</h2>'
+            '<p>Demi keamanan, link <code>vless://&hellip;</code> lengkap (berisi UUID, public key, dan short ID) '
+            'hanya ditampilkan setelah login. Koneksi proxy Xray sendiri tetap langsung (TCP) ke port '
+            f'<code>{port_esc}</code>, bukan lewat port HTTP publish ini.</p>'
+            '<p><a class="btn" href="/login">Masuk di /login</a></p></div>'
+        )
+        script = ""
+    else:
+        info = _read_xray_client_info()
+        if not info["exists"]:
+            top_card = (
+                '<div class="card warn"><h2>File client.txt belum tersedia</h2>'
+                f'<p>Belum ditemukan di <code>{html.escape(info["path"])}</code>. '
+                'Pastikan project <code>xray</code> sudah berjalan lalu muat ulang halaman ini.</p></div>'
+            )
+            script = ""
+        elif not info["uri"]:
+            top_card = (
+                '<div class="card warn"><h2>URL vless:// tidak ditemukan</h2>'
+                f'<p>File <code>{html.escape(info["path"])}</code> ada, tetapi tidak memuat URI <code>vless://</code> yang valid.</p></div>'
+            )
+            script = ""
+        else:
+            uri_esc = html.escape(info["uri"], quote=True)
+            ph_html = ""
+            if info["placeholder"]:
+                ph_html = (
+                    '<p class="hint">Host masih berupa placeholder <code>&lt;SERVER_IP_OR_DOMAIN&gt;</code>. '
+                    'Isi IP/domain server di bawah (atau set env <code>XRAY_CLIENT_HOST</code>):</p>'
+                    '<input id="hostFix" type="text" placeholder="mis. 203.0.113.10 atau domainkamu.com">'
+                )
+            rows = ""
+            for label in ("UUID", "PublicKey (pbk)", "ShortId (sid)", "SNI", "Port", "Flow"):
+                if label in info["fields"]:
+                    rows += f"<tr><th>{html.escape(label)}</th><td><code>{html.escape(info['fields'][label])}</code></td></tr>"
+            fields_html = (
+                f'<div class="card"><h2>Detail koneksi aktif</h2><table>{rows}</table></div>'
+                if rows else ""
+            )
+            top_card = (
+                '<div class="card"><h2>URL VLESS Lengkap</h2>'
+                f'{ph_html}'
+                f'<textarea id="vlessUri" readonly rows="4" spellcheck="false">{uri_esc}</textarea>'
+                '<div class="actions">'
+                '<button id="btnCopy" type="button">Salin URL</button>'
+                '<a class="btn sec" href="/xray/uri" target="_blank" rel="noopener">Teks polos (/xray/uri)</a>'
+                '<span id="copyMsg" class="hint"></span>'
+                '</div></div>'
+                f'{fields_html}'
+            )
+            script = """<script>
+(function(){
+  var ta = document.getElementById('vlessUri');
+  var base = ta ? ta.value : '';
+  var hf = document.getElementById('hostFix');
+  if (hf && ta) {
+    hf.addEventListener('input', function(){
+      var h = hf.value.trim();
+      if (!h) { ta.value = base; return; }
+      var fmt = (h.indexOf(':') !== -1 && h[0] !== '[') ? '[' + h + ']' : h;
+      ta.value = base.replace('<SERVER_IP_OR_DOMAIN>', fmt);
+    });
+  }
+  var btn = document.getElementById('btnCopy');
+  var msg = document.getElementById('copyMsg');
+  if (btn && ta) {
+    btn.addEventListener('click', function(){
+      var val = ta.value;
+      function done(ok){ if (msg) msg.textContent = ok ? 'Tersalin!' : 'Gagal menyalin otomatis, pilih & salin manual.'; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(val).then(function(){ done(true); }, function(){
+          ta.select();
+          try { done(document.execCommand('copy')); } catch(e) { done(false); }
+        });
+      } else {
+        ta.select();
+        try { done(document.execCommand('copy')); } catch(e) { done(false); }
+      }
+    });
+  }
+})();
+</script>"""
+
+    return f"""<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Xray — Cara Pakai</title><style>
-body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f6f8;color:#17212b}
-main{max-width:820px;margin:20px auto;padding:0 12px 40px}
-.card{background:#fff;border-radius:10px;padding:18px;margin-top:14px;box-shadow:0 1px 4px #0002}
-h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 8px}
-p,li{font-size:14px;line-height:1.65}code{background:#eef2f7;padding:1px 5px;border-radius:4px;font-size:12px;word-break:break-all}
-table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #e5e7eb;padding:5px 7px;text-align:left;vertical-align:top}
-.warn{background:#fffbeb;border:1px solid #fde68a}
+<title>Xray — URL VLESS &amp; Cara Pakai</title><style>
+body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f6f8;color:#17212b}}
+main{{max-width:820px;margin:20px auto;padding:0 12px 40px}}
+.card{{background:#fff;border-radius:10px;padding:18px;margin-top:14px;box-shadow:0 1px 4px #0002}}
+h1{{font-size:22px;margin:0}}h2{{font-size:16px;margin:0 0 8px}}
+p,li{{font-size:14px;line-height:1.65}}code{{background:#eef2f7;padding:1px 5px;border-radius:4px;font-size:12px;word-break:break-all}}
+table{{border-collapse:collapse;width:100%;font-size:13px}}td,th{{border-bottom:1px solid #e5e7eb;padding:5px 7px;text-align:left;vertical-align:top}}
+th{{width:160px;color:#475569;font-weight:600}}
+.warn{{background:#fffbeb;border:1px solid #fde68a}}
+textarea,input[type=text]{{width:100%;box-sizing:border-box;font-family:ui-monospace,monospace;font-size:12px;padding:10px;border:1px solid #cbd5e1;border-radius:8px;margin-top:6px;word-break:break-all}}
+.actions{{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}}
+button,.btn{{display:inline-block;padding:8px 14px;border:0;border-radius:6px;background:#2563eb;color:#fff;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer}}
+.btn.sec{{background:#334155}}
+.hint{{font-size:12px;color:#475569}}
 </style></head><body><main>
-<h1>Xray — Cara Pakai</h1>
-<div class="card warn"><h2>Penting</h2>
-<p>Halaman ini hanya <b>info cara memakai</b>. Koneksi proxy Xray <b>tidak</b> melewati port HTTP publish ini &mdash; aplikasi klien kamu terhubung langsung (TCP) ke port Xray di server ini (default <code>__XRAY_PORT__</code>, VLESS + REALITY + Vision). Demi keamanan, halaman publik ini <b>sengaja tidak menampilkan</b> UUID, public key, short ID, atau link klien aslinya.</p></div>
-<div class="card"><h2>1. Ambil link klien dari server (admin)</h2>
-<p>Di server, link.<code>vless://&hellip;</code> dan semua field klien tertulis di file rahasia <code>/data/xray/client.txt</code> (mode 600). Ambil hanya lewat akses admin, misalnya SSH ke server lalu <code>cat /data/xray/client.txt</code>. Bila di dalamnya host masih berupa placeholder (<code>&lt;SERVER_IP_OR_DOMAIN&gt;</code>), ganti dengan IP publik atau domain server ini.</p></div>
-<div class="card"><h2>2. Import ke aplikasi klien</h2>
-<p>Salin seluruh URI <code>vless://&hellip;</code> dari <code>client.txt</code>, lalu di aplikasi klien (NekoBox, v2rayNG, Streisand, Hiddify, dan sejenisnya) pilih <b>import from clipboard / link</b> dan tempel URI-nya. Aktifkan profil tersebut, lalu uji dengan membuka <code>https://example.com</code>.</p></div>
-<div class="card"><h2>3. Bila mengisi manual</h2>
+<h1>Xray — URL VLESS &amp; Cara Pakai</h1>
+{top_card}
+<div class="card"><h2>Cara Import ke Aplikasi Klien</h2>
+<p>Salin seluruh URI <code>vless://&hellip;</code> lengkap di atas, lalu di aplikasi klien (NekoBox, v2rayNG, Streisand, Hiddify, dan sejenisnya) pilih <b>import from clipboard / link</b> dan tempel URI-nya. Aktifkan profil tersebut, lalu uji dengan membuka <code>https://example.com</code>.</p></div>
+<div class="card"><h2>Parameter Manual (VLESS + REALITY + Vision)</h2>
 <table>
 <tr><td>Protocol</td><td>VLESS</td></tr>
 <tr><td>Address</td><td>IP publik / domain server ini</td></tr>
-<tr><td>Port</td><td><code>__XRAY_PORT__</code> (default 443)</td></tr>
+<tr><td>Port</td><td><code>{port_esc}</code> (default 443)</td></tr>
 <tr><td>Encryption</td><td>none</td></tr>
 <tr><td>Flow</td><td><code>xtls-rprx-vision</code></td></tr>
 <tr><td>Transport</td><td>TCP</td></tr>
 <tr><td>Security</td><td>REALITY</td></tr>
-<tr><td>SNI</td><td><code>www.microsoft.com</code> (default; persisnya sesuai <code>client.txt</code>)</td></tr>
+<tr><td>SNI</td><td><code>www.microsoft.com</code> (default; persisnya sesuai detail di atas)</td></tr>
 <tr><td>Fingerprint</td><td><code>chrome</code></td></tr>
-<tr><td>Public key (pbk) / Short ID (sid)</td><td>dari <code>/data/xray/client.txt</code> di server</td></tr>
 </table></div>
 <div class="card"><h2>Catatan</h2>
 <ul>
@@ -221,7 +397,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px
 <li>Membuka halaman ini di browser tidak menjalankan proxy; yang menjalankan adalah aplikasi klien yang terhubung langsung ke port Xray server.</li>
 <li>Ganti port/SNI hanya bersamaan dengan konfigurasi servernya (<code>XRAY_PORT</code> / <code>XRAY_REALITY_SERVER_NAME</code> di project xray), lalu sesuaikan isian kliennya.</li>
 </ul></div>
-</main></body></html>"""
+</main>{script}</body></html>"""
 
 
 # Route dokumen yang dikenal router UI OpenCode (parser di bundle UI):
@@ -525,8 +701,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.command == "GET" and _pth == "/xray/uri":
+            if not _is_system_authed(self.headers):
+                self._send_json(401, {"error": "login atau token diperlukan"})
+                return
+            info = _read_xray_client_info()
+            if not info["uri"]:
+                self._send_json(404, {"error": "URI vless:// tidak ditemukan di client.txt"})
+                return
+            body = (info["uri"] + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.command == "GET" and _pth in ("/xray", "/xray/"):
-            body = XRAY_INFO_PAGE.replace("__XRAY_PORT__", str(XRAY_PORT)).encode("utf-8")
+            body = _render_xray_page(_is_system_authed(self.headers)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

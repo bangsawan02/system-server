@@ -33,15 +33,19 @@ Binary dicari berurutan: `$XRAY_BIN` → `./xray/xray` → `/usr/local/bin/xray`
 `${TOOLCHAIN_DIR:-/data/toolchains}/xray/<tag>/xray` (checksum SHA-256
 dari `.dgst` resmi diverifikasi).
 
-## Halaman info `/xray`
+## Halaman `/xray` (URL VLESS lengkap)
 
 Lewat port publish, `GET /xray` dan `GET /xray/` menampilkan halaman
-**cara pakai** statis dari `ss-front-proxy` (langkah mengambil link dari
-`client.txt` lewat akses admin, field isian manual VLESS+REALITY, dan
-peringatan keamanan). Halaman itu tidak menampilkan UUID/public key/
-short ID/link klien asli — data itu hanya ada di
-`${XRAY_DATA_DIR:-/data/xray}/client.txt` di server. Koneksi proxy-nya
-sendiri tetap langsung ke port Xray (default 443), bukan lewat HTTP.
+panduan dari `front-proxy.py`. Jika sudah login (`ss_session` dari `/login`)
+atau mengirim `Authorization: Bearer <SERVER_TOKEN>` / `X-Access-Token`,
+halaman ini menampilkan **URL `vless://` lengkap** beserta detail koneksi
+(`UUID`, `PublicKey`, `ShortId`, `SNI`, `Port`, `Flow`) dan tombol **Salin URL**.
+Endpoint `GET /xray/uri` mengembalikan URI `vless://` polos (`text/plain`)
+untuk akses autentikasi via CLI (`curl`). Jika host di `client.txt` masih
+placeholder `<SERVER_IP_OR_DOMAIN>`, otomatis diganti dengan env
+`XRAY_CLIENT_HOST` bila diset (atau bisa diubah langsung di halaman sebelum
+disalin). Tanpa login/token, rahasia tidak pernah ditampilkan. Koneksi
+proxy-nya sendiri tetap langsung ke port Xray (default 443), bukan lewat HTTP.
 
 ## Menjalankan / menghentikan
 
