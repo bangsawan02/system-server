@@ -428,6 +428,12 @@ const state = {
   lastError: null,
   upstream: null,
   bindWarningLogged: false,
+  startedAtMs: 0,
+  routingInProgress: false,
+  lastRoutingCycleAt: 0,
+  ocPid: 0,
+  childDownSince: 0,
+  lastDesiredActive: false,
 };
 
 // Toggle on/off dari dashboard, persisten di state.json (mode default
@@ -621,6 +627,7 @@ async function reconcileOnce(reason) {
   state.childPid = child.pid || 0;
   state.configHash = hash;
   state.startedAt = nowIso();
+  state.startedAtMs = Date.now();
   state.upstream = publicSummary(parsed, src.from);
   state.lastError = null;
   if (state._hadChild) state.restarts += 1;
@@ -662,6 +669,283 @@ function inboundStatus() {
   if (httpPort() > 0) list.push({ tag: 'http-in', protocol: 'http', bind, port: httpPort(), listening: portListening(httpPort()) });
   if (socksPort() > 0) list.push({ tag: 'socks-in', protocol: 'socks', bind, port: socksPort(), listening: portListening(socksPort()) });
   return list;
+}
+
+// --- Routing request OpenCode lewat proxy (supervisor env) -------------------
+// Req: "selalu lewatkan request OpenCode jika config client xray aktif".
+// Env proxy hanya dibaca proses saat start, jadi penyesuaian dilakukan
+// dengan me-cycle proses OpenCode (bukan container) dari spec /proc
+// yang sama persis (argv/cwd/environ) ± env proxy. Dipicu hanya bila
+// env aktual OpenCode tidak cocok dengan kondisi aktif/tidak xray.
+
+const PROXY_ENV_KEYS = [
+  'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy',
+  'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
+];
+
+function ocPidFilePath() {
+  return process.env.OPENCODE_PID_FILE
+    || path.join(process.env.OPENCODE_HOME || '/data/opencode', 'opencode.pid');
+}
+
+function ocPort() {
+  return Number(cfg('OPENCODE_PORT', '4096')) || 4096;
+}
+
+function readOcPid() {
+  const pid = readRawOcPid();
+  return pid > 0 && isPidAlive(pid) ? pid : 0;
+}
+
+function readRawOcPid() {
+  let raw = '';
+  try { raw = fs.readFileSync(ocPidFilePath(), 'utf8'); } catch { return 0; }
+  const pid = Number.parseInt(raw, 10);
+  return Number.isInteger(pid) && pid > 0 ? pid : 0;
+}
+
+// Cari pid pemilik listener di port tertentu via inode socket di /proc.
+// Dipakai mengadopsi instance OpenCode yang benar-benar listen bila
+// pidfile ditimpa watchdog dengan pid spawn yang sudah mati.
+function findListenerPid(port) {
+  const hex = Number(port).toString(16).toUpperCase().padStart(4, '0');
+  const inodes = new Set();
+  for (const f of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    try {
+      for (const line of fs.readFileSync(f, 'utf8').split('\n').slice(1)) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length >= 10 && cols[1].endsWith(`:${hex}`) && cols[3] === '0A') {
+          inodes.add(cols[9]);
+        }
+      }
+    } catch {}
+  }
+  if (inodes.size === 0) return 0;
+  let fallback = 0;
+  for (const name of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === process.pid) continue;
+    try {
+      for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) {
+        let link = '';
+        try { link = fs.readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
+        const m = link.match(/^socket:\[(\d+)\]$/);
+        if (!m || !inodes.has(m[1])) continue;
+        if (!fallback) fallback = pid;
+        let cmd = '';
+        try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch {}
+        if (cmd.includes('opencode')) return pid;
+      }
+    } catch {}
+  }
+  return fallback;
+}
+
+function readEnviron(pid) {
+  const env = {};
+  try {
+    for (const part of fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) {
+      if (!part) continue;
+      const i = part.indexOf('=');
+      if (i > 0) env[part.slice(0, i)] = part.slice(i + 1);
+    }
+  } catch {}
+  return env;
+}
+
+function captureLaunchSpec(pid) {
+  try {
+    const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+    if (argv.length === 0) return null;
+    let cwd = '/tmp';
+    try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`) || cwd; } catch {}
+    return { argv, cwd, env: readEnviron(pid) };
+  } catch {
+    return null;
+  }
+}
+
+function desiredProxyEnv() {
+  const out = {};
+  if (httpPort() > 0) {
+    const url = `http://127.0.0.1:${httpPort()}`;
+    out.HTTP_PROXY = url;
+    out.HTTPS_PROXY = url;
+    out.http_proxy = url;
+    out.https_proxy = url;
+  }
+  if (socksPort() > 0) {
+    const url = `socks5h://127.0.0.1:${socksPort()}`;
+    out.ALL_PROXY = url;
+    out.all_proxy = url;
+  }
+  if (Object.keys(out).length > 0) {
+    out.NO_PROXY = '127.0.0.1,localhost,::1';
+    out.no_proxy = '127.0.0.1,localhost,::1';
+  }
+  return out;
+}
+
+// Status aktif untuk routing: enabled + terkonfigurasi + child hidup.
+// Child yang baru start (mis. tepat sesudah wrapper restart) tetap
+// dihitung aktif — syarat "stabil 5 dtk" dulu membuat startup salah
+// menilai nonaktif lalu mencabut proxy dari OpenCode (cycle boros).
+// Child mati terus-menerus >30 dtk baru dinyatakan nonaktif (self-heal
+// ke direct); toggle off / sumber hilang adalah nonaktif seketika.
+function routingDesiredActive() {
+  if (!enabled()) {
+    state.lastDesiredActive = false;
+    state.childDownSince = 0;
+    return false;
+  }
+  if (!effectiveSummary().configured) {
+    state.lastDesiredActive = false;
+    state.childDownSince = 0;
+    return false;
+  }
+  const alive = state.child && state.childPid && isPidAlive(state.childPid);
+  if (alive) {
+    state.childDownSince = 0;
+    state.lastDesiredActive = true;
+    return true;
+  }
+  if (!state.childDownSince) state.childDownSince = Date.now();
+  if (Date.now() - state.childDownSince > 30000) {
+    state.lastDesiredActive = false;
+    return false;
+  }
+  return state.lastDesiredActive;
+}
+
+async function stopPidGracefully(pid) {
+  try { process.kill(pid, 'SIGTERM'); } catch {}
+  const t = Number(cfg('OPENCODE_SHUTDOWN_TIMEOUT', '8')) || 8;
+  const deadline = Date.now() + Math.min(30, Math.max(1, t)) * 1000;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await sleepMs(100);
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+  const deadline2 = Date.now() + 2000;
+  while (Date.now() < deadline2) {
+    if (!isPidAlive(pid)) return true;
+    await sleepMs(100);
+  }
+  return !isPidAlive(pid);
+}
+
+async function waitForPort(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (portListening(port)) return true;
+    await sleepMs(200);
+  }
+  return portListening(port);
+}
+
+async function reconcileOpencodeRouting(reason = 'watch') {
+  if (state.routingInProgress || shuttingDown) return;
+  state.routingInProgress = true;
+  try {
+    // Resolusi pid OpenCode yang sedang melayani: pidfile bisa ditimpa
+    // watchdog entrypoint dengan pid spawn gagal-bind (mati hitungan
+    // detik) — bila begitu, adopsi pemilik listener port yang sebenarnya.
+    let pid = readOcPid();
+    if (!pid && portListening(ocPort())) {
+      const lp = findListenerPid(ocPort());
+      if (lp) pid = lp;
+    }
+    if (!pid && state.ocPid && isPidAlive(state.ocPid) && portListening(ocPort())) {
+      pid = state.ocPid;
+    }
+    if (!pid) return;
+
+    const active = routingDesiredActive();
+    const desired = active ? desiredProxyEnv() : {};
+    const currentEnv = readEnviron(pid);
+    const keys = new Set([...PROXY_ENV_KEYS, ...Object.keys(desired)]);
+    let mismatch = false;
+    for (const k of keys) {
+      if ((currentEnv[k] || '') !== (desired[k] || '')) { mismatch = true; break; }
+    }
+    if (!mismatch) {
+      // Instance yang melayani sudah sesuai — adopsi sebagai instance
+      // resmi kita dan pastikan pidfile menunjuk ke dia.
+      const adopted = state.ocPid !== pid;
+      state.ocPid = pid;
+      if (readRawOcPid() !== pid) {
+        try { fs.writeFileSync(ocPidFilePath(), `${pid}\n`); } catch {}
+        log(`pidfile OpenCode diperbaiki ke instance yang listen (pid ${pid})${adopted ? ' [adopsi]' : ''}`);
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const cooldownSec = Number(cfg('OPENCODE_ROUTING_COOLDOWN_SEC', '15'));
+    const cooldownMs = (Number.isFinite(cooldownSec) && cooldownSec >= 0 ? cooldownSec : 15) * 1000;
+    if (now - state.lastRoutingCycleAt < cooldownMs) {
+      log(`routing opencode (${reason}): env belum selaras, tunggu jeda siklus anti-flap...`);
+      return;
+    }
+    state.lastRoutingCycleAt = now;
+
+    const spec = captureLaunchSpec(pid);
+    if (!spec) {
+      log(`routing opencode (${reason}) GAGAL: spec proses OpenCode (pid ${pid}) tidak terbaca dari /proc — tidak di-cycle`);
+      return;
+    }
+    for (const k of PROXY_ENV_KEYS) delete spec.env[k];
+    Object.assign(spec.env, desired);
+
+    log(`routing opencode (${reason}): ${active ? 'mengaktifkan' : 'menonaktifkan'} proxy pada OpenCode (pid ${pid}) — cycle proses OpenCode saja...`);
+    const stopped = await stopPidGracefully(pid);
+    if (!stopped) {
+      log(`routing opencode GAGAL: OpenCode (pid ${pid}) tidak berhenti setelah SIGTERM+SIGKILL`);
+      return;
+    }
+    const guardPid = readOcPid();
+    if (portListening(ocPort()) || guardPid) {
+      log('routing opencode dibatalkan: OpenCode sudah start lagi oleh watchdog sebelum relaunch kami — evaluasi ulang tick berikutnya');
+      return;
+    }
+
+    const logPath = path.join(clientDir(), 'opencode-relaunched.log');
+    let logFd = null;
+    try {
+      fs.mkdirSync(clientDir(), { recursive: true });
+      logFd = fs.openSync(logPath, 'a');
+    } catch {}
+    let child;
+    try {
+      child = spawn(spec.argv[0], spec.argv.slice(1), {
+        cwd: spec.cwd,
+        env: spec.env,
+        detached: true,
+        stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
+      });
+    } catch (err) {
+      if (logFd !== null) { try { fs.closeSync(logFd); } catch {} }
+      log(`routing opencode GAGAL spawn: ${err.message} — watchdog entrypoint akan men-start OpenCode (tanpa perubahan env)`);
+      return;
+    }
+    if (logFd !== null) { try { fs.closeSync(logFd); } catch {} }
+    const newPid = child.pid || 0;
+    child.on('error', (err) => log(`relaunch OpenCode error: ${err.message}`));
+    if (newPid) {
+      child.unref();
+      state.ocPid = newPid;
+      try { fs.writeFileSync(ocPidFilePath(), `${newPid}\n`); } catch {}
+    }
+    const ok = newPid && (await waitForPort(ocPort(), 30000));
+    log(ok
+      ? `routing opencode selesai: OpenCode jalan lagi (pid ${newPid}) dengan proxy ${active ? 'aktif (127.0.0.1)' : 'nonaktif (direct)'}`
+      : `PERINGATAN: relaunch OpenCode (pid ${newPid || '-'}) belum listen di port ${ocPort()} dalam 30s — watchdog entrypoint adalah jaring pengaman start berikutnya`);
+  } catch (err) {
+    log(`routing opencode error (${reason}): ${err.message}`);
+  } finally {
+    state.routingInProgress = false;
+  }
 }
 
 // --- HTTP status (loopback saja) ----------------------------------------------
@@ -869,6 +1153,16 @@ async function statusPayload() {
       restarts: state.restarts,
     },
     lastError: state.lastError,
+    routing: (() => {
+      const pid = readOcPid();
+      const e = pid ? readEnviron(pid) : {};
+      return {
+        opencodePid: pid || null,
+        opencodeHasProxyEnv: PROXY_ENV_KEYS.some((k) => Boolean(e[k])),
+        desiredProxyActive: routingDesiredActive(),
+        lastCycleAt: state.lastRoutingCycleAt ? new Date(state.lastRoutingCycleAt).toISOString() : null,
+      };
+    })(),
     watchSec: watchSec(),
     time: nowIso(),
   };
@@ -904,6 +1198,7 @@ async function startServer() {
       }
       if (req.method === 'POST' && p === '/reload') {
         await reconcile('http');
+        await reconcileOpencodeRouting('reload');
         sendJson(res, 200, await statusPayload());
         return;
       }
@@ -916,6 +1211,7 @@ async function startServer() {
         setEnabled(body.enabled);
         log(`toggle dashboard: client ${body.enabled ? 'DIAKTIFKAN' : 'DIMATIKAN'}`);
         await reconcile('toggle');
+        await reconcileOpencodeRouting('toggle');
         sendJson(res, 200, await statusPayload());
         return;
       }
@@ -936,6 +1232,7 @@ async function startServer() {
           writeSettings(settings);
           log('link tersimpan dihapus via dashboard — kembali ke client.txt');
           await reconcile('link-clear');
+          await reconcileOpencodeRouting('link-clear');
           sendJson(res, 200, await statusPayload());
           return;
         }
@@ -984,6 +1281,7 @@ async function startServer() {
         writeSettings(settings);
         log(`link baru disimpan via dashboard -> ${parsed.host}:${parsed.port} security=${parsed.security || 'none'}`);
         await reconcile('link');
+        await reconcileOpencodeRouting('link');
         sendJson(res, 200, await statusPayload());
         return;
       }
@@ -1005,13 +1303,25 @@ async function startServer() {
     log(`PERINGATAN: inbound proxy bind ke ${bindAddr()} (bukan loopback)`);
   }
 
-  const watch = setInterval(() => { void reconcile('watch'); }, watchSec() * 1000);
-  void reconcile('startup');
+  const watch = setInterval(() => {
+    void reconcile('watch').then(() => reconcileOpencodeRouting('watch'));
+  }, watchSec() * 1000);
+  // Guard pidfile: watchdog entrypoint menimpa pidfile dengan pid spawn
+  // gagal-bind tiap beberapa detik; kembalikan ke instance ber-proxy
+  // kami (hanya tulis bila berbeda — diam agar tidak spam log).
+  const pidfileGuard = setInterval(() => {
+    if (shuttingDown || !state.ocPid || !isPidAlive(state.ocPid)) return;
+    if (readRawOcPid() !== state.ocPid && portListening(ocPort())) {
+      try { fs.writeFileSync(ocPidFilePath(), `${state.ocPid}\n`); } catch {}
+    }
+  }, 2000);
+  void reconcile('startup').then(() => reconcileOpencodeRouting('startup'));
 
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(watch);
+    clearInterval(pidfileGuard);
     await stopChild();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref?.();

@@ -43,6 +43,19 @@ mengubah project tersebut selain env proxynya.
 - **Toggle on/off** di dashboard mematikan/menyalakan proses xray anak
   (persisten di `/data/xray-client/state.json`, default awal dari
   `XRAY_CLIENT_ENABLED`); saat off, watch tidak menyalakan anak lagi.
+- **Routing request OpenCode**: selama config client xray aktif
+  (enabled + terkonfigurasi + proses xray hidup), supervisor project
+  ini menyelaraskan env proxy proses OpenCode
+  (`HTTP(S)_PROXY=http://127.0.0.1:<http-port>`,
+  `ALL_PROXY=socks5h://127.0.0.1:<socks-port>`) — penyesuaian
+  me-cycle **proses OpenCode saja** dari spec `/proc` yang sama
+  (container tidak restart; sesi UI terputus sesaat). Toggle off /
+  config hilang mencabut env itu dengan cara yang sama; child mati
+  terus-menerus >30 dtk juga dinyatakan nonaktif (self-heal ke
+  direct). Watchdog entrypoint dapat menimpa pidfile OpenCode dengan
+  pid spawn gagal-bind — supervisor mengadopsi instance yang
+  benar-benar listen di port OpenCode dan menjaga pidfile tetap ke
+  arahnya.
 - **Input link di dashboard**: link `vless://` yang ditempel
   divalidasi dulu dengan `xray run -test` — yang buruk ditolak (400)
   tanpa disimpan dan tanpa mengganggu proses yang jalan. Link valid

@@ -51,7 +51,10 @@ npm run logs -- pingy          # lihat log proyek
   di `127.0.0.1:18080/18082` menuju server Xray project `xray` (link
   dari `/data/xray/client.txt` atau input dashboard di rute publik
   `/client-xray/` — bind app tetap loopback, endpoint mutasi butuh
-  token). Inbound proxy wajib tetap loopback (bind non-loopback =
+  token). Selama config xray aktif, env proxy proses OpenCode
+  diselaraskan oleh supervisor project ini (cycle proses OpenCode
+  saja bila berubah; hati-hati, sesi UI terputus sesaat saat itu).
+  Inbound proxy wajib tetap loopback (bind non-loopback =
   open relay); config/link tersimpan hanya di
   `/data/xray-client/{config.json,settings.json}`, jangan commit.
 - Backup DB OpenCode ke GitHub ditangani project `opencode-backup`
