@@ -83,3 +83,15 @@ npm run logs -- pingy          # lihat log proyek
   `entrypoint.sh` **atau** proyek `projects/node-project/opencode-backup`
   (HF dataset LFS). Di Cloud Run, mount volume persisten ke `/data` agar
   `desktop`, `opencode-backup`, dan sesi OpenCode tidak hilang saat cold start.
+
+## Anti-OOM (wajib untuk semua perintah & build)
+
+Container Cloud Run / runtime memiliki RAM terbatas — **jangan sampai memicu OOM** saat menjalankan atau membangun apa pun:
+
+- Cek sisa memori sebelum instalasi/build berat (bandingkan `MemAvailable` di `/proc/meminfo` atau `free -m` dengan `MIN_MEM_MB`, default `1024` MB). Jika di bawah ambang batas, tunda/ringankan proses atau hentikan sementara proyek non-esensial.
+- Jalankan build/install **satu per satu secara berurutan**, jangan paralel (hindari banyak proses `npm install`, `docker build`, atau kompilasi bersamaan).
+- Gunakan opsi hemat memori bila memungkinkan: `npm ci --no-audit --no-fund`, `--prefer-offline`, batasi heap Node bila perlu (`NODE_OPTIONS=--max-old-space-size=512`), dan batasi job kompilasi (`MAKEFLAGS=-j1` / `nproc` rendah).
+- Jangan membaca file/log/arsip besar sekaligus ke memori; gunakan streaming atau batasi ukuran output (`tail`/`head`).
+- Hapus file sementara, tarball unduhan, dan cache build segera setelah selesai.
+- Jaga `Dockerfile` tetap ramping — jangan menanam dependensi desktop/toolchain berat ke image utama jika bisa dipasang on-demand atau disimpan di `/data`.
+- Untuk auth NVIDIA NIM di OpenCode, set env `NVIDIA_TOKEN` (atau `NVIDIA_API_KEY`); `entrypoint.sh` otomatis meneruskannya ke proses OpenCode, mengisi `auth.json` (mode `600`), dan mendaftarkan provider `nvidia` di `opencode.json` via `{env:NVIDIA_API_KEY}` tanpa menyimpan token ke repo (perubahan `entrypoint.sh` butuh restart/recreate container).

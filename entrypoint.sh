@@ -407,8 +407,105 @@ pid_is_alive() {
 trap '' HUP
 trap graceful_shutdown TERM INT
 
+ensure_opencode_nvidia_auth() {
+  local nvidia_key="${NVIDIA_API_KEY:-${NVIDIA_TOKEN:-}}"
+  [ -n "$nvidia_key" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local auth_file="$OPENCODE_STATE_DIR/auth.json"
+  local cfg_dir="$OPENCODE_CONFIG_DIR/opencode"
+  local cfg_file="$cfg_dir/opencode.json"
+  local cfg_jsonc="$cfg_dir/opencode.jsonc"
+  mkdir -p "$OPENCODE_STATE_DIR" "$cfg_dir" 2>/dev/null || return 0
+  NVIDIA_KEY_VALUE="$nvidia_key" python3 - "$auth_file" "$cfg_file" "$cfg_jsonc" <<'PYNVIDIA' || true
+import json, os, sys
+
+auth_file, cfg_file, cfg_jsonc = sys.argv[1:4]
+key = os.environ.get("NVIDIA_KEY_VALUE", "").strip()
+if not key:
+    sys.exit(0)
+
+# 1) auth.json (mode 600): simpan kredensial provider "nvidia" tanpa menimpa provider lain.
+auth_data = {}
+write_auth = True
+if os.path.exists(auth_file):
+    try:
+        with open(auth_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            auth_data = loaded
+        else:
+            write_auth = False
+    except Exception:
+        write_auth = False
+
+if write_auth:
+    desired = {"type": "api", "key": key}
+    if auth_data.get("nvidia") != desired:
+        auth_data["nvidia"] = desired
+        tmp = f"{auth_file}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(auth_data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, auth_file)
+        try:
+            os.chmod(auth_file, 0o600)
+        except OSError:
+            pass
+        print("[entrypoint] auth NVIDIA ditambahkan ke auth.json OpenCode")
+
+# 2) opencode.json: daftarkan provider nvidia memakai {env:NVIDIA_API_KEY} (tanpa menulis token).
+# Lewati jika user sudah memakai opencode.jsonc atau sudah punya provider.nvidia sendiri.
+if not os.path.exists(cfg_jsonc):
+    cfg_data = None
+    if os.path.exists(cfg_file):
+        try:
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg_data = loaded
+        except Exception:
+            cfg_data = None
+    else:
+        cfg_data = {"$schema": "https://opencode.ai/config.json"}
+
+    if isinstance(cfg_data, dict):
+        providers = cfg_data.get("provider")
+        if providers is None:
+            providers = {}
+            cfg_data["provider"] = providers
+        if isinstance(providers, dict) and "nvidia" not in providers:
+            providers["nvidia"] = {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "NVIDIA NIM",
+                "options": {
+                    "baseURL": "https://integrate.api.nvidia.com/v1",
+                    "apiKey": "{env:NVIDIA_API_KEY}",
+                },
+            }
+            tmp = f"{cfg_file}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg_data, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, cfg_file)
+            print("[entrypoint] provider nvidia ditambahkan ke opencode.json (via env NVIDIA_API_KEY)")
+PYNVIDIA
+}
+
 start_opencode() {
   ensure_opencode_dirs || true
+  ensure_opencode_nvidia_auth || true
+  local -a oc_env=(
+    "HOME=$OPENCODE_HOME"
+    "XDG_CONFIG_HOME=$OPENCODE_CONFIG_DIR"
+    "XDG_DATA_HOME=$OPENCODE_DATA_DIR"
+    "XDG_CACHE_HOME=$OPENCODE_CACHE_DIR"
+    "OPENCODE_SERVER_PASSWORD=$OPENCODE_PASSWORD"
+  )
+  local nvidia_key="${NVIDIA_API_KEY:-${NVIDIA_TOKEN:-}}"
+  if [ -n "$nvidia_key" ]; then
+    oc_env+=("NVIDIA_API_KEY=$nvidia_key")
+  fi
   rm -f "$OPENCODE_PID_FILE" 2>/dev/null || true
   # Jalankan OpenCode di sesi terpisah (setsid) di luar manager npm,
   # supaya npm run restart / npm stop / reload proyek tidak pernah mematikan OpenCode.
@@ -419,20 +516,12 @@ start_opencode() {
   # itulah yang selalu menunjuk proses OpenCode yang sebenarnya,
   # dan pidfile lama (dari boot sebelumnya) dibuang lebih dulu.
   if command -v setsid >/dev/null 2>&1; then
-    HOME="$OPENCODE_HOME" \
-    XDG_CONFIG_HOME="$OPENCODE_CONFIG_DIR" \
-    XDG_DATA_HOME="$OPENCODE_DATA_DIR" \
-    XDG_CACHE_HOME="$OPENCODE_CACHE_DIR" \
-    OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
+    env "${oc_env[@]}" \
       setsid bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' _ \
       "$OPENCODE_PID_FILE" "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
       >/proc/1/fd/1 2>&1 </dev/null &
   else
-    HOME="$OPENCODE_HOME" \
-    XDG_CONFIG_HOME="$OPENCODE_CONFIG_DIR" \
-    XDG_DATA_HOME="$OPENCODE_DATA_DIR" \
-    XDG_CACHE_HOME="$OPENCODE_CACHE_DIR" \
-    OPENCODE_SERVER_PASSWORD="$OPENCODE_PASSWORD" \
+    env "${oc_env[@]}" \
       bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' _ \
       "$OPENCODE_PID_FILE" "$OPENCODE_BIN" serve --hostname 0.0.0.0 --port 4096 \
       >/proc/1/fd/1 2>&1 </dev/null &

@@ -351,7 +351,9 @@ class TunnelManager {
       const tmp = `${this.settingsFile}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ publicHost: this.settingsPublicHost }, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, this.settingsFile);
-    } catch {}
+    } catch (err) {
+      console.error(`[host-tunnel] gagal menyimpan settings.json: ${err && err.message ? err.message : err}`);
+    }
   }
 
   setPublicHost(rawHost) {
@@ -413,7 +415,9 @@ class TunnelManager {
       const tmp = `${this.storeFile}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, this.storeFile);
-    } catch {}
+    } catch (err) {
+      console.error(`[host-tunnel] gagal menyimpan tunnels.json: ${err && err.message ? err.message : err}`);
+    }
   }
 
   _makeEntry(id, cfg) {
@@ -693,6 +697,10 @@ class TunnelManager {
     const entry = this.tunnels.get(id);
     if (!entry) throw new Error('tunnel tidak ditemukan');
     entry.wantRunning = false;
+    if (entry.retryTimer) {
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = null;
+    }
     this._closeListener(entry);
     this.tunnels.delete(id);
     this.save();
@@ -726,7 +734,14 @@ function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i <= 0) continue;
+    const k = part.slice(0, i).trim();
+    const raw = part.slice(i + 1).trim();
+    try {
+      out[k] = decodeURIComponent(raw);
+    } catch {
+      out[k] = raw;
+    }
   }
   return out;
 }
@@ -1221,7 +1236,7 @@ async function serve(opts) {
   }
 
   function authed(req) {
-    if (!token) return true;
+    if (!token) return process.env.ALLOW_NO_AUTH === '1';
     const hdr = String(req.headers['x-tunnel-token'] || req.headers['x-pingy-token'] || '');
     if (hdr && safeEqual(hdr, token)) return true;
     const auth = String(req.headers.authorization || '');
@@ -1240,10 +1255,15 @@ async function serve(opts) {
       const p = u.pathname;
 
       if (req.method === 'GET' && p === '/healthz') {
-        return send(res, 200, {
+        const base = {
           ok: true,
           name: 'host-tunnel',
           version: VERSION,
+          uptime: Math.round(process.uptime()),
+        };
+        if (!authed(req)) return send(res, 200, base);
+        return send(res, 200, {
+          ...base,
           via: 'host',
           previouslyPinggy: true,
           publicHost: manager.effectivePublicHost(),
@@ -1258,7 +1278,6 @@ async function serve(opts) {
           sshBinary: SSH_BIN,
           dataDir,
           tunnelCount: manager.tunnels.size,
-          uptime: Math.round(process.uptime()),
           startedAt: STARTED_AT,
           memory: {
             rssMB: Math.round(process.memoryUsage().rss / 1048576),
@@ -1274,12 +1293,17 @@ async function serve(opts) {
 
       if (p === '/login') {
         if (req.method === 'GET') {
-          if (!token || authed(req)) return redirect(res, './');
+          if (authed(req)) return redirect(res, './');
           return send(res, 200, loginPage(), 'text/html');
         }
         if (req.method === 'POST') {
           const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
           const now = Date.now();
+          if (attempts.size > 100) {
+            for (const [k, v] of attempts) {
+              if (!v || v.resetAt < now) attempts.delete(k);
+            }
+          }
           let st = attempts.get(ip);
           if (!st || st.resetAt < now) { st = { count: 0, resetAt: now + 60000 }; attempts.set(ip, st); }
           if (st.count >= 10) return send(res, 429, loginPage('Terlalu banyak percobaan. Tunggu 1 menit.'), 'text/html');
@@ -1299,12 +1323,12 @@ async function serve(opts) {
       }
 
       if (req.method === 'GET' && p === '/') {
-        if (token && !authed(req)) return redirect(res, './login');
+        if (!authed(req)) return redirect(res, './login');
         return send(res, 200, INDEX_PAGE, 'text/html');
       }
 
       if (p.startsWith('/api/')) {
-        if (token && !authed(req)) {
+        if (!authed(req)) {
           return send(res, 401, { error: 'login required — buka /login atau kirim header x-tunnel-token (x-pingy-token lama masih diterima)' });
         }
 
