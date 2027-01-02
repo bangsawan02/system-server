@@ -108,10 +108,22 @@ curl http://127.0.0.1:5059/__healthz
 | `home/.vnc/kasmvnc.yaml` | Hasil generate dari settings setiap start — jangan edit manual |
 | `home/.kasmpasswd` | Kredensial KasmVNC (hash) untuk user di settings |
 | `downloads/*.deb` | Cache `.deb` KasmVNC (versi dari `kasmVersion`) |
+| `apps/firefox-esr/` | Ekstrak tarballresmi Firefox ESR (dari `downloads/firefox-esr-latest.tar.xz`); profil browser tetap di `home/.mozilla/` |
 | `tls/server.crt` + `tls/server.key` | Cert/key lokal yang dibuat otomatis. kasmvncserver selalu menuntut file ini terbaca user sesi walau protokol HTTP (≠ snakeoil sistem yang 640 `root:ssl-cert`) |
 | `logs/install.log` | Output apt-get/curl saat install on-demand |
 | `logs/kasmvncserver.log` | stdout/stderr `kasmvncserver -fg` |
 | `status.json` | Status terakhir wrapper (dibaca `npm run status` bila HTTP tak menjawab) |
+
+Browser: **Firefox ESR** sudah termasuk. Ubuntu Jammy tidak punya paket
+`firefox-esr` (paket `firefox`-nya hanya stub Snap), jadi wrapper mengunduh
+tarball resmi ESR-terbaru dari CDN Mozilla saat pertama start, mengekstraknya
+ke `apps/firefox-esr/` (persisten di `/data/desktop`), memasang deps apt
+yang kurang bila ada (`libasound2` dsb.), membuat symlink
+`/usr/local/bin/firefox-esr` (dan `firefox`), serta launcher menu XFCE
+*Firefox ESR*. Profilnya di `home/.mozilla/` milik user `desktop`.
+Upgrade ESR: hapus `apps/firefox-esr/` + `downloads/firefox-esr-latest.tar.xz`
+lalu `npm run restart -- desktop` — versi terbaru diunduh ulang, container
+tidak ikut restart.
 
 Sesi berjalan sebagai user unix `desktop` khusus (dibuat otomatis,
 home di atas) — bukan root — dengan sesi tunggal display `:20`.

@@ -60,6 +60,14 @@ const KASM_LOG = path.join(LOGS_DIR, 'kasmvncserver.log');
 const TLS_DIR = path.join(DESKTOP_DIR, 'tls');
 const TLS_CERT = path.join(TLS_DIR, 'server.crt');
 const TLS_KEY = path.join(TLS_DIR, 'server.key');
+const APPS_DIR = path.join(DESKTOP_DIR, 'apps');
+const FIREFOX_DIR = path.join(APPS_DIR, 'firefox-esr');
+const FIREFOX_BIN = path.join(FIREFOX_DIR, 'firefox');
+const FIREFOX_TAR = path.join(DOWNLOADS_DIR, 'firefox-esr-latest.tar.xz');
+// Dependensi sistem tarball Firefox ESR yang tidak dibundel. Sebagian
+// besar sudah datang bersama stack XFCE; yang dicek/dipasang di sini
+// hanya yang kurang (mis. libasound2 di container segar).
+const FIREFOX_DEPS = ['libasound2', 'libgtk-3-0', 'libnss3', 'libnspr4', 'libdbus-glib-1-2', 'libxt6'];
 const OS_USER = 'desktop'; // user unix pemilik sesi XFCE (terpisah dari user login VNC)
 const XFCE_PACKAGES = [
   'xfce4-session', 'xfwm4', 'xfce4-panel', 'xfdesktop4', 'thunar',
@@ -130,7 +138,7 @@ function pidCmdlineIncludes(pid, needle) {
   try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(needle); } catch { return true; }
 }
 function ensureDirs() {
-  for (const d of [DESKTOP_DIR, HOME_DIR, VNC_DIR, RUN_DIR, LOGS_DIR, DOWNLOADS_DIR, TLS_DIR]) {
+  for (const d of [DESKTOP_DIR, HOME_DIR, VNC_DIR, RUN_DIR, LOGS_DIR, DOWNLOADS_DIR, TLS_DIR, APPS_DIR]) {
     try { fs.mkdirSync(d, { recursive: true }); } catch {}
   }
 }
@@ -334,6 +342,7 @@ function writeStatusFile() {
       wrapperPort: Number(process.env.PORT || 5059) || 5059,
       username: settings ? settings.username : null,
       resolution: settings ? `${settings.width}x${settings.height}x${settings.depth}` : null,
+      firefoxEsr: firefoxInstalled(),
       updatedAt: nowIso(),
     }, null, 2) + '\n');
   } catch {}
@@ -398,6 +407,68 @@ async function ensurePackages() {
   missing = missingBins();
   if (missing.length > 0) throw new Error(`install selesai tapi binary masih hilang: ${missing.join(', ')}`);
   appendInstallLog(`--- [${nowIso()}] install on-demand selesai ---\n`);
+}
+
+// --- Firefox ESR (tarball resmi Mozilla, persisten di DESKTOP_DIR) ----------
+// Ubuntu Jammy hanya punya stub Snap untuk firefox dan tidak punya
+// paket firefox-esr sama sekali, jadi ESR diambil dari CDN Mozilla
+// (produk esr-latest) dan diekstrak ke DESKTOP_DIR/apps — binary-nya
+// ikut bertahan lintas buat-ulang container, hanya deps apt yang
+// diperiksa ulang tiap start.
+
+function firefoxInstalled() {
+  try { fs.accessSync(FIREFOX_BIN, fs.constants.X_OK); return true; } catch { return false; }
+}
+
+function packageInstalled(pkg) {
+  const r = runQuiet('dpkg-query', ['-W', '-f=${Status}', pkg]);
+  return r.code === 0 && r.stdout.includes('install ok installed');
+}
+
+async function ensureFirefox() {
+  if (!firefoxInstalled()) {
+    if (!settings.autoInstall) {
+      throw new Error(`Firefox ESR belum terpasang (${FIREFOX_BIN} tidak ada) dan autoInstall=false. ` +
+        'Pasang manual atau set autoInstall=true lewat /__settings.');
+    }
+    if (!fs.existsSync(FIREFOX_TAR)) {
+      setPhase('installing', 'download Firefox ESR (tarball resmi Mozilla)');
+      const osParam = process.arch === 'x64' ? 'linux64'
+        : process.arch === 'arm64' ? 'linux64-aarch64' : null;
+      if (!osParam) throw new Error(`arsitektur tidak didukung untuk Firefox ESR: ${process.arch}`);
+      const url = `https://download.mozilla.org/?product=firefox-esr-latest-ssl&os=${osParam}&lang=en-US`;
+      const tmp = `${FIREFOX_TAR}.tmp${process.pid}`;
+      appendInstallLog(`\n--- [${nowIso()}] download Firefox ESR: ${url} ---\n`);
+      const r = await runStreaming('curl', ['-fsSL', '--retry', '3', '-o', tmp, url], { timeoutMs: 900000 });
+      if (r.code !== 0) throw new Error(`download Firefox ESR gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+      fs.renameSync(tmp, FIREFOX_TAR);
+    }
+    setPhase('installing', 'ekstrak Firefox ESR ke /data/desktop/apps');
+    fs.mkdirSync(FIREFOX_DIR, { recursive: true });
+    const r = await runStreaming('tar', ['-xJf', FIREFOX_TAR, '-C', FIREFOX_DIR, '--strip-components=1'], { timeoutMs: 600000 });
+    if (r.code !== 0) throw new Error(`ekstrak Firefox ESR gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+    try { fs.chmodSync(FIREFOX_BIN, 0o755); } catch {}
+  }
+  // Symlink nama perintah (dipakai juga Exec launcher XFCE lewat PATH).
+  for (const name of ['firefox-esr', 'firefox']) {
+    const link = path.join('/usr/local/bin', name);
+    let cur = '';
+    try { cur = fs.readlinkSync(link); } catch {}
+    if (cur !== FIREFOX_BIN) runQuiet('ln', ['-sf', FIREFOX_BIN, link]);
+  }
+  const missingDeps = FIREFOX_DEPS.filter((p) => !packageInstalled(p));
+  if (missingDeps.length > 0) {
+    setPhase('installing', `apt-get install dependensi Firefox ESR: ${missingDeps.join(' ')}`);
+    appendInstallLog(`\n--- [${nowIso()}] install dependensi Firefox ESR: ${missingDeps.join(' ')} ---\n`);
+    let r = await runStreaming('apt-get', ['update'], { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 600000 });
+    if (r.code !== 0) throw new Error(`apt-get update (deps Firefox) gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+    r = await runStreaming('apt-get', ['install', '-y', '--no-install-recommends', ...missingDeps],
+      { env: { DEBIAN_FRONTEND: 'noninteractive' }, timeoutMs: 900000 });
+    if (r.code !== 0) throw new Error(`install dependensi Firefox ESR gagal (exit ${r.code}), lihat ${INSTALL_LOG}`);
+  }
+  if (!firefoxInstalled()) {
+    throw new Error(`Firefox ESR tetap tidak ada di ${FIREFOX_BIN} setelah install`);
+  }
 }
 
 // --- User unix + home XFCE ---------------------------------------------------
@@ -528,6 +599,28 @@ function prepareHome() {
   if (!fs.existsSync(marker)) { writeAtomic(marker, '', 0o644); runQuiet('chown', [`${OS_USER}:${OS_USER}`, marker]); }
   writeUserFile(path.join(VNC_DIR, 'kasmvnc.yaml'), generatedYaml(), 0o644, false);
   ensureKasmpasswd();
+  // Launcher menu XFCE untuk Firefox ESR (profil/profil data tetap di
+  // ~/.mozilla milik user sesi). Marker sama seperti xstartup: edit
+  // manual tanpa marker dihormati, file hasil generate diperbarui.
+  const appDir = path.join(HOME_DIR, '.local', 'share', 'applications');
+  fs.mkdirSync(appDir, { recursive: true });
+  runQuiet('chown', ['-R', `${OS_USER}:${OS_USER}`, path.join(HOME_DIR, '.local')]);
+  const ffEntry = [
+    '# desktop-project:managed-firefox-entry',
+    '[Desktop Entry]',
+    'Name=Firefox ESR',
+    'GenericName=Web Browser',
+    `Exec=${FIREFOX_BIN} %u`,
+    `Icon=${path.join(FIREFOX_DIR, 'browser', 'chrome', 'icons', 'default', 'default128.png')}`,
+    'Type=Application',
+    'Terminal=false',
+    'Categories=Network;WebBrowser;',
+    'MimeType=text/html;text/xml;application/xhtml+xml;application/vnd.mozilla.xul+xml;text/moz-url;installed-open-wml;text/vnd.rn-realtext;',
+    'StartupNotify=true',
+    'StartupWMClass=firefox-esr',
+    '',
+  ].join('\n');
+  writeUserFile(path.join(appDir, 'firefox-esr.desktop'), ffEntry, 0o644, true);
 }
 
 function cleanupStaleKasm() {
@@ -582,6 +675,7 @@ async function startKasm() {
   try {
     // Install dulu: prepareHome() membutuhkan kasmvncpasswd (binary KasmVNC).
     await ensurePackages();
+    await ensureFirefox();
     setPhase('starting', 'menyiapkan user/home XFCE');
     prepareHome();
     cleanupStaleKasm();
@@ -737,6 +831,7 @@ function statusPayload() {
     username: settings.username,
     resolution: `${settings.width}x${settings.height}x${settings.depth}`,
     publicPrefix: settings.publicPrefix,
+    firefoxEsr: firefoxInstalled(),
     installsLogTail: installTail.slice(-5),
     time: nowIso(),
   };
