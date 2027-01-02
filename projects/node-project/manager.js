@@ -51,7 +51,7 @@ const PROJECT_NAME_RE = /^[a-z0-9_-]+$/;
 const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.cache', 'data', 'run', 'bin']);
 const RESERVED_EXACT = new Set([
   '/oc', '/api', '/repo', '/files', '/exec', '/run', '/info',
-  '/tools', '/health', '/healthz', '/login', '/logout',
+  '/tools', '/health', '/healthz', '/login', '/logout', '/dashboard',
 ]);
 const RESERVED_PREFIXES = ['/oc/', '/api/', '/repo/', '/files/'];
 

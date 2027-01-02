@@ -1,0 +1,35 @@
+name: Build & Syntax Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check (bash, node, python, json)
+        run: |
+          bash -n entrypoint.sh supervisor.sh repo-sync.sh projects/node-project/run.sh projects/node-project/xray/run.sh
+          for f in $(find projects/node-project -name '*.js' -not -path '*/node_modules/*'); do node --check "$f"; done
+          for f in $(find projects/node-project -name '*.py'); do python3 -m py_compile "$f"; done
+          for f in $(find . -name '*.json' -not -path './.git/*' -not -path '*/node_modules/*'); do
+            node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" "$f"
+          done
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Test Docker build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

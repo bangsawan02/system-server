@@ -216,7 +216,7 @@ function sendJson(res, status, obj) {
   send(res, status, 'application/json; charset=utf-8', JSON.stringify(obj));
 }
 
-function serveStatic(reqPath, res) {
+function serveStatic(reqPath, req, res) {
   let decoded = '';
   try {
     decoded = decodeURIComponent(reqPath);
@@ -234,17 +234,29 @@ function serveStatic(reqPath, res) {
     sendJson(res, 403, { error: 'akses ditolak' });
     return;
   }
+  function sendNotFound() {
+    if (String((req && req.headers && req.headers.accept) || '').includes('text/html')) {
+      send(
+        res,
+        404,
+        'text/html; charset=utf-8',
+        `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>404 — Tidak Ditemukan</title><style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3rem auto;padding:0 1rem;color:#111827}a{color:#2563eb}</style></head><body><h1>404</h1><p>Halaman <code>${escapeHtml(reqPath)}</code> tidak ditemukan.</p><p><a href="/">Kembali ke Beranda</a> · <a href="/oc/">Buka OpenCode</a></p></body></html>`
+      );
+      return;
+    }
+    sendJson(res, 404, { error: `route tidak ditemukan: ${reqPath}` });
+  }
   try {
     const stat = fs.statSync(full);
     if (!stat.isFile()) {
-      sendJson(res, 404, { error: `route tidak ditemukan: ${reqPath}` });
+      sendNotFound();
       return;
     }
     const ext = path.extname(full).toLowerCase();
     const ct = MIME_TYPES[ext] || 'application/octet-stream';
     send(res, 200, ct, fs.readFileSync(full));
   } catch {
-    sendJson(res, 404, { error: `route tidak ditemukan: ${reqPath}` });
+    sendNotFound();
   }
 }
 
@@ -303,7 +315,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (method === 'GET' || method === 'HEAD') {
-    serveStatic(pth, res);
+    serveStatic(pth, req, res);
     return;
   }
 

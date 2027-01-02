@@ -21,7 +21,9 @@ Env: GATEWAY_HOST (default 0.0.0.0), GATEWAY_PORT (default 5055),
 Auth OpenCode diteruskan apa adanya (login Basic `opencode` di browser).
 """
 
+import gzip
 import http.client
+import re
 import io
 import json
 import os
@@ -163,6 +165,25 @@ REQ_DROP = {
     "content-length",
 }
 RESP_DROP = {"connection", "keep-alive", "transfer-encoding"}
+
+OC_PATH_FIX_SCRIPT = (
+    b"<script>(function(){var p=location.pathname;"
+    b"if(p==='/oc'||p==='/oc/'){history.replaceState(history.state,'','/'+location.search+location.hash);}"
+    b"else if(p.indexOf('/oc/')===0){history.replaceState(history.state,'',p.slice(3)+location.search+location.hash);}"
+    b"})();</script>"
+)
+_HEAD_TAG_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
+
+
+def _inject_oc_path_fix(html_bytes):
+    if b"history.replaceState(history.state,'','/'+location.search+location.hash)" in html_bytes:
+        return html_bytes
+    m = _HEAD_TAG_RE.search(html_bytes)
+    if m:
+        pos = m.end()
+        return html_bytes[:pos] + OC_PATH_FIX_SCRIPT + html_bytes[pos:]
+    return OC_PATH_FIX_SCRIPT + html_bytes
+
 
 INDEX_HTML = b"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>system-gateway</title></head>
@@ -357,7 +378,14 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json(400, {"error": str(exc)})
             return
-        headers = [(k, v) for k, v in self.headers.items() if k.lower() not in REQ_DROP]
+        req_path = urlsplit(self.path).path or "/"
+        want_oc_html_fix = self.command == "GET" and (req_path == "/oc" or req_path.startswith("/oc/"))
+        headers = [
+            (k, v) for k, v in self.headers.items()
+            if k.lower() not in REQ_DROP and not (want_oc_html_fix and k.lower() == "accept-encoding")
+        ]
+        if want_oc_html_fix:
+            headers.append(("Accept-Encoding", "identity"))
         if body or self.command in ("POST", "PUT", "PATCH"):
             headers.append(("Content-Length", str(len(body))))
 
@@ -384,6 +412,75 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            cenc = (resp.getheader("Content-Encoding") or "").strip().lower()
+            clen_raw = resp.getheader("Content-Length")
+            try:
+                clen_ok = clen_raw is None or int(clen_raw) <= 2 * 1024 * 1024
+            except ValueError:
+                clen_ok = False
+            if (
+                want_oc_html_fix
+                and resp.status == 200
+                and "text/html" in ctype
+                and cenc in ("", "identity", "gzip")
+                and clen_ok
+            ):
+                raw_html = resp.read(2 * 1024 * 1024 + 1)
+                if len(raw_html) <= 2 * 1024 * 1024:
+                    rewritten = None
+                    if cenc == "gzip":
+                        try:
+                            rewritten = _inject_oc_path_fix(gzip.decompress(raw_html))
+                        except OSError:
+                            rewritten = None
+                    else:
+                        rewritten = _inject_oc_path_fix(raw_html)
+                    if rewritten is not None:
+                        self.send_response_only(resp.status, resp.reason)
+                        for key, value in resp.getheaders():
+                            lowered = key.lower()
+                            if lowered in RESP_DROP or lowered in ("content-length", "content-encoding", "etag"):
+                                continue
+                            self.send_header(key, value)
+                        self.send_header("Content-Length", str(len(rewritten)))
+                        self.end_headers()
+                        self.wfile.write(rewritten)
+                        self.wfile.flush()
+                        return
+                    # Fallback: kirim body asli apa adanya bila gzip gagal didekompresi.
+                    self.send_response_only(resp.status, resp.reason)
+                    for key, value in resp.getheaders():
+                        lowered = key.lower()
+                        if lowered in RESP_DROP or lowered == "content-length":
+                            continue
+                        self.send_header(key, value)
+                    self.send_header("Content-Length", str(len(raw_html)))
+                    self.end_headers()
+                    self.wfile.write(raw_html)
+                    self.wfile.flush()
+                    return
+                # Body melebihi batas 2MB: lanjut kirim sisa stream apa adanya.
+                self.send_response_only(resp.status, resp.reason)
+                for key, value in resp.getheaders():
+                    lowered = key.lower()
+                    if lowered in RESP_DROP or lowered == "content-length":
+                        continue
+                    self.send_header(key, value)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%X\r\n" % len(raw_html) + raw_html + b"\r\n")
+                self.wfile.flush()
+                while True:
+                    chunk = resp.read1(8192)
+                    if not chunk:
+                        break
+                    self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
             self.send_response_only(resp.status, resp.reason)
             has_length = False
             for key, value in resp.getheaders():

@@ -4,22 +4,21 @@
 Port publish platform hanya bisa satu (PORT, default 8000). Di Docker lokal
 system-server memang di 8000 dan gateway OpenCode di 5055 terpisah. Di sini
 proxy kecil ini duduk di PORT:
-  - /oc, /oc/*            -> gateway 127.0.0.1:5055 (strip TIDAK dilakukan;
-                             gateway yang men-strip prefix /oc)
+  - /                     -> proyek node-project/home (routes.json["/"]),
+                             fallback system-server 8001 (tidak pernah ke OpenCode)
+  - /oc                   -> 302 /oc/ (bersihkan cookie oc=1 lama)
+  - /oc/*                 -> gateway 127.0.0.1:5055 (strip dilakukan di gateway,
+                             HTML disisipi fix pathname agar SPA tidak error)
   - path absolut UI OpenCode (/_assets/, /icons/, /api/, /event, /global,
-    /pty, /site.webmanifest, /favicon.ico) dengan Referer /oc
+    /pty, /site.webmanifest, /favicon.ico) & route UI dikenal (/automations,
+    /settings, /connect, /components, /new-session, /server/<id>/session/<id>)
                           -> gateway 127.0.0.1:5055
-  - route UI dikenal (/automations, /settings, /connect, /components,
-    /new-session, /server/<server>/session/<id>) -> gateway (selalu,
-    tak tergantung cookie; "/" tetap diputuskan cookie)
-  - route project node-project (/pingy, dst.) -> port container ybs;
-                              daftar route dibaca dari ROUTES_FILE yang
-                              ditulis supervisor node-project, prefix
-                              di-strip di sini (project baru cukup tambah
-                              folder di node-project, tanpa edit file ini)
+  - route project node-project (/pingy, /desktop, /client-xray, dst.)
+                          -> port proyek ybs dari ROUTES_FILE (prefix di-strip)
   - /xray, /xray/ (GET)   -> halaman info cara pakai Xray (statis, tanpa secret)
-  - path system (/info, /files/*, /repo/*, dst) -> system-server 8001
-  - selain itu            -> 404 (bukan route UI; jangan teruskan ke SPA)
+  - path system (/info, /files/*, /repo/*, /login, /logout, /healthz, dst.)
+                          -> system-server 8001
+  - selain itu            -> proyek home (jika routes.json["/"] aktif), else 404
 Auth: /oc TIDAK dicek di sini (OpenCode punya login Basic sendiri:
 user opencode, password SERVER_TOKEN) supaya aset/_assets bisa dimuat
 browser tanpa token query. Rute system-server tetap dicek token oleh

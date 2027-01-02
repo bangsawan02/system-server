@@ -73,3 +73,13 @@ npm run logs -- pingy          # lihat log proyek
   (siklus berhenti-start proses OpenCode saja; container tidak restart)
   atau CLI saat OpenCode mati; jangan pernah menukar `opencode.db` saat
   proses OpenCode hidup di luar siklus itu.
+- Halaman utama `/` dilayani proyek `projects/node-project/home/` (port `5060`,
+  `ROUTE_PATH=/`, `NEED_TOKEN=1`), bukan `supervisor.sh` dan tidak pernah
+  diambil alih cookie `oc=1`. OpenCode diakses lewat `/oc/` (`gateway/main.py`
+  menyuntikkan fix `history.replaceState` agar router SPA OpenCode tidak error).
+- Default `AUTH_SCOPE=all` supaya endpoint API (`/exec`, `/run`, `/files/*`,
+  `/repo/*`) wajib autentikasi saat dipublikasikan di Cloud Run.
+- Pilih salah satu mekanisme backup OpenCode: hook `OPENCODE_BACKUP_*` di
+  `entrypoint.sh` **atau** proyek `projects/node-project/opencode-backup`
+  (HF dataset LFS). Di Cloud Run, mount volume persisten ke `/data` agar
+  `desktop`, `opencode-backup`, dan sesi OpenCode tidak hilang saat cold start.

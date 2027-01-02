@@ -251,6 +251,9 @@ opencode_restore_data() {
   [ "$OPENCODE_RESTORED" = "1" ] && return 0
   OPENCODE_RESTORED=1
   ensure_opencode_dirs || true
+  if { [ -n "$OPENCODE_BACKUP_FILE" ] || [ -n "$OPENCODE_RESTORE_HOOK" ] || [ -n "$OPENCODE_BACKUP_HOOK" ]; } &&      { [ -s /data/opencode-backup/settings.json ] || [ -n "${OPENCODE_BACKUP_REPO:-}" ]; }; then
+    echo "[entrypoint] PERINGATAN: hook backup entrypoint.sh dan proyek opencode-backup sama-sama terkonfigurasi — pilih salah satu agar tidak saling menimpa opencode.db" >&2
+  fi
   if [ -n "$OPENCODE_RESTORE_HOOK" ]; then
     echo "[entrypoint] menjalankan OPENCODE_RESTORE_HOOK ..."
     if OPENCODE_HOME="$OPENCODE_HOME"        OPENCODE_CONFIG_DIR="$OPENCODE_CONFIG_DIR"        OPENCODE_DATA_DIR="$OPENCODE_DATA_DIR"        OPENCODE_CACHE_DIR="$OPENCODE_CACHE_DIR"        OPENCODE_STATE_DIR="$OPENCODE_STATE_DIR"        OPENCODE_BACKUP_FILE="$OPENCODE_BACKUP_FILE"        bash -c "$OPENCODE_RESTORE_HOOK"; then

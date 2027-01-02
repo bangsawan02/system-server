@@ -26,6 +26,7 @@ projects/node-project/
 | `opencode` *(istimewa)* | `setsid opencode serve --port 4096` *(oleh `entrypoint.sh`)* | `4096` | **Dilindungi** — tidak ikut mati/restart saat `npm run restart` / `npm stop` |
 | `front-proxy` | `npm start` (`python3 front-proxy.py`) | `8000` / `$PORT` | Handoff mulus dari proses bootstrap `entrypoint.sh` |
 | `gateway` | `npm start` (`python3 main.py`) | `5055` | Proxy `/oc/` ke OpenCode `127.0.0.1:4096` |
+| `home` | `5060` | Halaman utama `/` (bisa diubah di `home/public/index.html` tanpa rebuild container; tidak pernah diambil alih OpenCode). Lihat `home/README.md` |
 | `pingy` | `npm start` (`node pingy.js --serve`) | `5056` | `ROUTE=1` → `/pingy/` di `front-proxy`; tunnel publiknya host ini sendiri (`TUNNEL_PUBLIC_HOST`), bukan Pinggy eksternal |
 | `xray` | `npm start` (`sh run.sh`) | `443` | Config/key tetap persisten di `/data/xray` |
 | `opencode-backup` | `npm start` (`node backup.js serve`) | `5057` | Snapshot online `opencode.db` berkala → push ke repo GitHub privat terpisah (default `<owner>/opencode-backup`); restore lewat tombol di dashboard project ini (proses OpenCode berhenti sesaat lalu nyala lagi, container tidak restart). Lihat `opencode-backup/README.md` |
