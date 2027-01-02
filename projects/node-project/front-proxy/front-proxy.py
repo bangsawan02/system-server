@@ -107,8 +107,8 @@ def _load_routes():
             for route_path, port in data.items():
                 if not isinstance(route_path, str) or not isinstance(port, int):
                     continue
-                normalized = route_path.rstrip("/")
-                if not normalized.startswith("/") or not normalized or _is_reserved_route(normalized):
+                normalized = "/" if route_path == "/" else route_path.rstrip("/")
+                if not normalized.startswith("/") or _is_reserved_route(normalized):
                     continue
                 loaded[normalized] = port
     except Exception:
@@ -123,6 +123,8 @@ def _load_routes():
 def _match_project_route(path):
     routes = _load_routes()
     for route_path, port in sorted(routes.items(), key=lambda kv: -len(kv[0])):
+        if route_path == "/":
+            continue
         if path == route_path or path.startswith(route_path + "/"):
             rest = path[len(route_path):] or "/"
             if not rest.startswith("/"):
@@ -201,6 +203,9 @@ class PayloadTooLarge(Exception):
 def _gateway_path(raw_path, headers):
     parsed = urlsplit(raw_path)
     path = parsed.path or "/"
+    if path == "/":
+        # "/" tidak pernah diarahkan ke OpenCode (dikelola projects/node-project/home).
+        return False
     if path == "/oc" or path.startswith("/oc/"):
         return True
     matched = False
@@ -216,20 +221,7 @@ def _gateway_path(raw_path, headers):
         # tanpa cookie oc=1 tetap sampai ke UI). "/" dikecualikan karena
         # ambigu dengan halaman status system-server.
         return True
-    if not matched and "oc=1" in (headers.get("Cookie") or ""):
-        # Cookie OpenCode menang, kecuali path API system-server eksplisit
-        # atau request membawa token system-server (Bearer/X-Access-Token/token=).
-        _auth = headers.get("Authorization") or headers.get("X-Access-Token") or ""
-        _tok = False
-        for _part in (parsed.query or "").split("&"):
-            if _part.startswith(("token=", "access_token=")):
-                _tok = True
-        if path.startswith(("/files/", "/repo/")) or path in ("/exec", "/run", "/info", "/tools"):
-            matched = False
-        elif _auth or _tok:
-            matched = False
-        else:
-            matched = _is_ui_path(path)
+    # Cookie oc=1 sengaja tidak dipakai lagi supaya "/" tidak pernah terambil alih OpenCode.
     if not matched:
         referer = urlsplit(headers.get("Referer", ""))
         matched = (referer.path == "/oc" or referer.path.startswith("/oc/")) and _is_ui_path(path)
@@ -433,31 +425,25 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             upstream.close()
 
-    def _redirect_oc(self, parsed):
-        pth = parsed.path or "/"
-        rest = pth[3:] if pth.startswith("/oc") else pth
-        if not rest.startswith("/"):
-            rest = "/" + rest
-        target = rest + (("?" + parsed.query) if parsed.query else "")
-        self.send_response(302)
-        self.send_header("Location", target)
-        self.send_header("Set-Cookie", "oc=1; path=/; max-age=604800")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
     def _handle(self):
         _parsed = urlsplit(self.path)
         _pth = _parsed.path or "/"
+        _root_port = _load_routes().get("/")
         if _pth == "/dashboard" or _pth == "/dashboard/":
-            # Bersihkan cookie oc=1 supaya "/" kembali ke dashboard System Server.
+            # Bersihkan cookie oc=1 lama supaya "/" selalu ke halaman utama.
             self.send_response(302)
             self.send_header("Location", "/")
             self.send_header("Set-Cookie", "oc=; path=/; max-age=0")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if _pth == "/oc" or _pth.startswith("/oc/"):
-            self._redirect_oc(_parsed)
+        if _pth == "/oc" and self.command in ("GET", "HEAD"):
+            _loc = "/oc/" + (("?" + _parsed.query) if _parsed.query else "")
+            self.send_response(302)
+            self.send_header("Location", _loc)
+            self.send_header("Set-Cookie", "oc=; path=/; max-age=0")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         if self.command == "GET" and _pth in ("/xray", "/xray/"):
             body = XRAY_INFO_PAGE.replace("__XRAY_PORT__", str(XRAY_PORT)).encode("utf-8")
@@ -493,8 +479,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not is_up:
                     self.path = "/oc" + pth + (("?" + parsed.query) if parsed.query else "")
             self._proxy(GATEWAY_PORT)
+        elif _pth == "/" and _root_port:
+            # "/" dilayani oleh proyek node-project (default: projects/node-project/home).
+            self._proxy(_root_port)
         elif _is_system_path(_pth):
             self._proxy(SYSTEM_PORT, header_timeout=None)
+        elif _root_port:
+            # Teruskan aset/halaman kustom milik proyek home (bukan ke OpenCode SPA).
+            self._proxy(_root_port)
         else:
             # Bukan route UI dikenal, bukan upstream, bukan route system:
             # 404 eksplisit, jangan teruskan ke SPA (error router UI).

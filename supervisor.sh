@@ -696,187 +696,34 @@ handle() {
                 /login) login_page 200 ;;
                 /logout) send_error 405 "logout harus POST" ;;
                 /)
-                    local html hn upst upfmt loadavg meminfo diskws routes_rows
-                    hn="$(hostname 2>/dev/null || echo '-')"
-                    upst="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)"
-                    upfmt="$((upst / 86400)) hari $(((upst % 86400) / 3600)) jam $(((upst % 3600) / 60)) menit"
-                    loadavg="$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo '-')"
-                    meminfo="$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%.0f MB bebas / %.0f MB total", a/1024, t/1024}' /proc/meminfo 2>/dev/null)"
-                    [ -n "$meminfo" ] || meminfo='-'
-                    diskws="$(df -h "$WORKSPACE_DIR" 2>/dev/null | awk 'NR==2{print $4" bebas dari "$2}')"
-                    [ -n "$diskws" ] || diskws='-'
-                    routes_rows=""
-                    if [ -f "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" ]; then
-                        routes_rows="$(jq -r 'to_entries[] | "<tr><td><a href=\"\(.key|@html)/\">\(.key|@html)/</a></td><td>Proyek aktif (127.0.0.1:\(.value))</td></tr>"' "${CONTAINER_STATE_DIR:-/data/container-runtime}/routes/routes.json" 2>/dev/null)"
-                    fi
+                    local html
                     html="$(cat <<'HTMLEOF'
 <!DOCTYPE html>
 <html lang="id">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>System Server Status</title>
+<title>System Server</title>
 <style>
-*{box-sizing:border-box}
-body{font-family:sans-serif;padding:1rem;max-width:720px;margin:0 auto}
-h1{font-size:1.25rem;margin-bottom:0.5rem}
-h2{font-size:1.05rem;margin:1.2rem 0 0.4rem}
-table{border-collapse:collapse;width:100%;margin-bottom:1rem}
-td,th{border:1px solid #ccc;padding:0.4rem;text-align:left;overflow-wrap:anywhere}
-th{background:#f4f4f4;width:40%}
-button{padding:0.6rem 1.2rem;font-size:1rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:4px}
-button:hover{background:#1d4ed8}
-button:disabled{opacity:0.6;cursor:not-allowed}
-#result{margin-top:1rem;padding:0.8rem;background:#f0f0f0;border-radius:4px;white-space:pre-wrap;font-family:monospace;font-size:0.9rem;display:none}
-.auth-note{font-size:0.85rem;color:#666;margin-bottom:1rem}
-.run-row{margin-top:1rem;display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center}
-#projectInput{padding:0.45rem;border:1px solid #ccc;border-radius:4px;min-width:260px;font-size:1rem}
-.hint{font-size:0.85rem;color:#666}
-.table-wrap{overflow-x:auto}
-@media (max-width:640px){
-body{padding:0.6rem}
-h1{font-size:1.1rem}
-button{width:100%}
-.run-row{flex-direction:column;align-items:stretch}
-#projectInput{min-width:0;width:100%}
-td,th{padding:0.35rem;font-size:0.85rem}
-}
+body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#111827;line-height:1.55}
+code{background:#f1f5f9;padding:2px 6px;border-radius:4px}
+a{color:#2563eb}
 </style>
 </head>
 <body>
-<h1>System Server</h1>
-<p class="auth-note">Kredensial sesi/token: <code>TOKEN_PLACEHOLDER</code> · <form method="post" action="/logout" style="display:inline"><button type="submit" style="padding:2px 10px;font-size:13px">Logout</button></form></p>
-<div class="table-wrap"><table>
-<tr><th>Nama</th><td>system-server</td></tr>
-<tr><th>Versi</th><td>shell-1.0.0</td></tr>
-<tr><th>Hostname</th><td>HOSTNAME_PLACEHOLDER</td></tr>
-<tr><th>Port</th><td>PORT_PLACEHOLDER</td></tr>
-<tr><th>Workspace</th><td>WORKSPACE_PLACEHOLDER</td></tr>
-<tr><th>Toolchain</th><td>TOOLCHAIN_PLACEHOLDER</td></tr>
-<tr><th>Uptime host</th><td>UPTIME_PLACEHOLDER</td></tr>
-<tr><th>Load average</th><td>LOAD_PLACEHOLDER</td></tr>
-<tr><th>Memori</th><td>MEMORY_PLACEHOLDER</td></tr>
-<tr><th>Disk workspace</th><td>DISK_PLACEHOLDER</td></tr>
-<tr><th>Repo</th><td id="repoInfo">memuat…</td></tr>
-</table></div>
-<h2>Rute tersedia</h2>
-<div class="table-wrap"><table>
-<tr><th>Path</th><th>Keterangan</th></tr>
-<tr><td><code>/</code></td><td>Dashboard ini (login)</td></tr>
-<tr><td><code>/login</code> · <code>POST /logout</code></td><td>Login gate &amp; keluar sesi</td></tr>
-<tr><td><code>/healthz</code></td><td>Health check (tanpa auth)</td></tr>
-<tr><td><a href="/oc/">/oc/</a></td><td>OpenCode UI via gateway (port publish/front-proxy)</td></tr>
-<tr><td><a href="/xray">/xray</a></td><td>Info cara pakai Xray (statis dari front-proxy)</td></tr>
-ROUTES_PLACEHOLDER
-</table></div>
-<p class="hint">Baris project berasal dari <code>routes.json</code> yang ditulis process manager npm/Node.js (<code>projects/node-project</code>). API system-server (Bearer/cookie sesi): <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
-<button id="syncBtn">Sinkronkan Repo Sekarang</button>
-<div class="run-row">
-<input id="projectInput" type="text" value="projects/node-project" aria-label="Path project di repo hasil sync">
-<button id="runBtn">Sync + Jalankan</button>
-</div>
-<p class="hint">Path project relatif terhadap repo hasil sync. Untuk <code>projects/node-project</code>, tombol ini sync + restart proyek npm tanpa build image; <b>OpenCode tetap hidup</b>.</p>
-<div id="result"></div>
-<script>
-const token = "TOKEN_PLACEHOLDER";
-document.getElementById("syncBtn").onclick = async () => {
-  const btn = document.getElementById("syncBtn");
-  const res = document.getElementById("result");
-  btn.disabled = true;
-  res.style.display = "block";
-  res.textContent = "Mengirim sinkronisasi...";
-  try {
-    const r = await fetch("/repo/sync", {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + token,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({})
-    });
-    res.textContent = "HTTP " + r.status + "\n" + await r.text();
-  } catch (e) {
-    res.textContent = "Gagal: " + e.message;
-  }
-  btn.disabled = false;
-};
-fetch("/repo/status", {headers: {"Authorization": "Bearer " + token}}).then(r => r.json()).then(j => {
-  const el = document.getElementById("repoInfo");
-  if (!el) return;
-  el.textContent = j.exists ? ("head " + (j.head || "-") + " · branch " + (j.branch || "-") + " · " + (j.dirty ? "dirty" : "bersih")) : "belum ter-sync";
-}).catch(() => { const el = document.getElementById("repoInfo"); if (el) el.textContent = "-"; });
-async function postJson(path, body) {
-  const r = await fetch(path, {
-    method: "POST",
-    headers: {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-    body: JSON.stringify(body || {})
-  });
-  const text = await r.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch (e) {}
-  return {status: r.status, ok: r.ok, text: text, json: json};
-}
-document.getElementById("runBtn").onclick = async () => {
-  const btn = document.getElementById("runBtn");
-  const syncBtn = document.getElementById("syncBtn");
-  const res = document.getElementById("result");
-  const project = (document.getElementById("projectInput").value || "").trim() || "projects/node-project";
-  const isContainer = project === "projects/node-project";
-  if (isContainer && !confirm("Sinkronkan repo lalu restart proyek npm di node-project? OpenCode tetap hidup dan tidak ikut mati.")) return;
-  btn.disabled = true; syncBtn.disabled = true;
-  res.style.display = "block";
-  const lines = ["1. Sinkronisasi repo..."];
-  const show = () => { res.textContent = lines.join(String.fromCharCode(10)); };
-  show();
-  try {
-    const s = await postJson("/repo/sync", {});
-    if (!s.ok || !s.json || s.json.success !== true) {
-      lines.push("Sinkron GAGAL (HTTP " + s.status + ")", s.text, "", "Project tidak dijalankan.");
-      show();
-      return;
-    }
-    lines.push("Sinkron OK (head " + (s.json.head || "-") + ")");
-    if (isContainer) {
-      lines.push("2. Restart supervisor (/repo/stop)...");
-      show();
-      const stop = await postJson("/repo/stop", {project: project});
-      lines.push("Stop supervisor: HTTP " + stop.status + " " + stop.text);
-      if (stop.status !== 200 && stop.status !== 404) {
-        lines.push("", "Restart dibatalkan: stop gagal.");
-        show();
-        return;
-      }
-      lines.push("3. Menjalankan supervisor (/repo/run)...");
-    } else {
-      lines.push("2. Menjalankan project (/repo/run)...");
-    }
-    show();
-    const r = await postJson("/repo/run", {project: project});
-    lines.push("", "Run " + project + ": HTTP " + r.status, r.text);
-    if (r.status === 409) lines.push("", "Catatan: project sudah berjalan. Untuk node-project, pakai tombol ini dengan project projects/node-project agar supervisor ikut direstart.");
-    show();
-  } catch (e) {
-    lines.push("Gagal: " + e.message);
-    show();
-  } finally {
-    btn.disabled = false; syncBtn.disabled = false;
-  }
-};
-</script>
+<h1>System Server (fallback)</h1>
+<p>Halaman utama <code>/</code> dikelola oleh proyek <code>projects/node-project/home/</code> agar bisa diubah setelah publish tanpa rebuild container.</p>
+<p>Saat ini proyek <code>home</code> belum aktif atau sedang mulai ulang. Tautan cepat:</p>
+<ul>
+<li><a href="/oc/">/oc/</a> — OpenCode UI</li>
+<li><a href="/healthz">/healthz</a> — Health check</li>
+<li><a href="/info">/info</a> — Info API</li>
+</ul>
+<form method="post" action="/logout"><button type="submit">Logout</button></form>
 </body>
 </html>
 HTMLEOF
                     )"
-                    html="${html//TOKEN_PLACEHOLDER/$at}"
-                    html="${html//PORT_PLACEHOLDER/$PORT}"
-                    html="${html//WORKSPACE_PLACEHOLDER/$WORKSPACE_DIR}"
-                    html="${html//TOOLCHAIN_PLACEHOLDER/$TOOLCHAIN_DIR}"
-                    html="${html//HOSTNAME_PLACEHOLDER/$hn}"
-                    html="${html//UPTIME_PLACEHOLDER/$upfmt}"
-                    html="${html//LOAD_PLACEHOLDER/$loadavg}"
-                    html="${html//MEMORY_PLACEHOLDER/$meminfo}"
-                    html="${html//DISK_PLACEHOLDER/$diskws}"
-                    html="${html//ROUTES_PLACEHOLDER/$routes_rows}"
                     send_response 200 "text/html" "$html";;
                 /info)
                     local rt="{"; local first=1 n

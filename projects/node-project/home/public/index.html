@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Server</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:1rem;max-width:760px;margin:0 auto;color:#111827;background:#f8fafc}
+h1{font-size:1.3rem;margin:0 0 .35rem}
+h2{font-size:1.05rem;margin:1.25rem 0 .45rem}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:1rem;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.meta{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;font-size:.86rem;color:#64748b;margin-bottom:.9rem}
+table{border-collapse:collapse;width:100%}
+td,th{border:1px solid #e5e7eb;padding:.45rem .55rem;text-align:left;overflow-wrap:anywhere;font-size:.9rem}
+th{background:#f1f5f9;width:36%;font-weight:600}
+button{padding:.58rem 1.1rem;font-size:.95rem;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:6px}
+button:hover{background:#1d4ed8}
+button:disabled{opacity:.6;cursor:not-allowed}
+.btn-logout{padding:.25rem .7rem;font-size:.82rem;background:#475569}
+.btn-logout:hover{background:#334155}
+#result{margin-top:1rem;padding:.8rem;background:#0f172a;color:#e2e8f0;border-radius:6px;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem;display:none}
+.run-row{margin-top:.85rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+#projectInput{padding:.5rem .6rem;border:1px solid #cbd5e1;border-radius:6px;min-width:250px;font-size:.95rem;flex:1}
+.hint{font-size:.82rem;color:#64748b;line-height:1.5;margin:.6rem 0}
+.table-wrap{overflow-x:auto}
+a{color:#2563eb;text-decoration:none}
+a:hover{text-decoration:underline}
+@media (max-width:640px){
+body{padding:.65rem}
+.run-row{flex-direction:column;align-items:stretch}
+.run-row button,#syncBtn{width:100%}
+#projectInput{min-width:0;width:100%}
+td,th{padding:.38rem;font-size:.84rem}
+}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>System Server</h1>
+<div class="meta">
+<span>Halaman utama ini berasal dari <code>projects/node-project/home/</code> (bisa diubah tanpa rebuild container).</span>
+<form method="post" action="/logout" style="margin:0"><button class="btn-logout" type="submit">Logout</button></form>
+</div>
+
+<div class="table-wrap"><table>
+<tr><th>Hostname</th><td><!--HOSTNAME--></td></tr>
+<tr><th>Workspace</th><td><!--WORKSPACE--></td></tr>
+<tr><th>Toolchain</th><td><!--TOOLCHAIN--></td></tr>
+<tr><th>Uptime host</th><td><!--UPTIME--></td></tr>
+<tr><th>Load average</th><td><!--LOADAVG--></td></tr>
+<tr><th>Memori</th><td><!--MEMORY--></td></tr>
+<tr><th>Disk workspace</th><td><!--DISK--></td></tr>
+<tr><th>Repo</th><td id="repoInfo">memuat…</td></tr>
+</table></div>
+
+<h2>Rute tersedia</h2>
+<div class="table-wrap"><table>
+<tr><th>Path</th><th>Keterangan</th></tr>
+<tr><td><code>/</code></td><td>Halaman ini (<code>projects/node-project/home</code>)</td></tr>
+<tr><td><code>/login</code> · <code>POST /logout</code></td><td>Login gate &amp; keluar sesi</td></tr>
+<tr><td><code>/healthz</code></td><td>Health check (tanpa auth)</td></tr>
+<tr><td><a href="/oc/">/oc/</a></td><td>OpenCode UI via gateway</td></tr>
+<tr><td><a href="/xray">/xray</a></td><td>Info cara pakai Xray</td></tr>
+<!--ROUTES_ROWS-->
+</table></div>
+
+<p class="hint">Daftar proyek dibaca langsung dari <code>routes.json</code> oleh process manager <code>projects/node-project</code>. API control plane: <code>GET /info</code>, <code>GET /tools</code>, <code>POST /exec</code>, <code>POST /run</code>, <code>/files/…</code>, <code>/repo/…</code>.</p>
+
+<button id="syncBtn">Sinkronkan Repo Sekarang</button>
+<div class="run-row">
+<input id="projectInput" type="text" value="projects/node-project" aria-label="Path project di repo hasil sync">
+<button id="runBtn">Sync + Jalankan</button>
+</div>
+<p class="hint">Untuk mengubah tampilan halaman <code>/</code> ini, cukup edit <code>projects/node-project/home/public/index.html</code> lalu push ke GitHub — tidak perlu rebuild container.</p>
+<div id="result"></div>
+</div>
+
+<script>
+const opts = (method, body) => ({
+  method,
+  credentials: "same-origin",
+  headers: body !== undefined ? {"Content-Type": "application/json"} : undefined,
+  body: body !== undefined ? JSON.stringify(body) : undefined,
+});
+
+document.getElementById("syncBtn").onclick = async () => {
+  const btn = document.getElementById("syncBtn");
+  const res = document.getElementById("result");
+  btn.disabled = true;
+  res.style.display = "block";
+  res.textContent = "Mengirim sinkronisasi...";
+  try {
+    const r = await fetch("/repo/sync", opts("POST", {}));
+    res.textContent = "HTTP " + r.status + "\n" + await r.text();
+  } catch (e) {
+    res.textContent = "Gagal: " + e.message;
+  }
+  btn.disabled = false;
+};
+
+fetch("/repo/status", {credentials: "same-origin"}).then(r => r.json()).then(j => {
+  const el = document.getElementById("repoInfo");
+  if (!el) return;
+  el.textContent = j.exists ? ("head " + (j.head || "-") + " · branch " + (j.branch || "-") + " · " + (j.dirty ? "dirty" : "bersih")) : "belum ter-sync";
+}).catch(() => {
+  const el = document.getElementById("repoInfo");
+  if (el) el.textContent = "-";
+});
+
+async function postJson(path, body) {
+  const r = await fetch(path, opts("POST", body || {}));
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (e) {}
+  return {status: r.status, ok: r.ok, text, json};
+}
+
+document.getElementById("runBtn").onclick = async () => {
+  const btn = document.getElementById("runBtn");
+  const syncBtn = document.getElementById("syncBtn");
+  const res = document.getElementById("result");
+  const project = (document.getElementById("projectInput").value || "").trim() || "projects/node-project";
+  const isContainer = project === "projects/node-project";
+  if (isContainer && !confirm("Sinkronkan repo lalu reload/restart proyek npm di node-project? OpenCode tetap hidup dan tidak ikut mati.")) return;
+  btn.disabled = true; syncBtn.disabled = true;
+  res.style.display = "block";
+  const lines = ["1. Sinkronisasi repo..."];
+  const show = () => { res.textContent = lines.join("\n"); };
+  show();
+  try {
+    const s = await postJson("/repo/sync", {});
+    if (!s.ok || !s.json || s.json.success !== true) {
+      lines.push("Sinkron GAGAL (HTTP " + s.status + ")", s.text, "", "Project tidak dijalankan.");
+      show();
+      return;
+    }
+    lines.push("Sinkron OK (head " + (s.json.head || "-") + ")");
+    if (isContainer) {
+      lines.push("2. Reload/restart supervisor (/repo/stop)...");
+      show();
+      const stop = await postJson("/repo/stop", {project});
+      lines.push("Stop supervisor: HTTP " + stop.status + " " + stop.text);
+      if (stop.status !== 200 && stop.status !== 404) {
+        lines.push("", "Restart dibatalkan: stop gagal.");
+        show();
+        return;
+      }
+      lines.push("3. Menjalankan supervisor (/repo/run)...");
+    } else {
+      lines.push("2. Menjalankan project (/repo/run)...");
+    }
+    show();
+    const r = await postJson("/repo/run", {project});
+    lines.push("", "Run " + project + ": HTTP " + r.status, r.text);
+    show();
+  } catch (e) {
+    lines.push("Gagal: " + e.message);
+    show();
+  } finally {
+    btn.disabled = false; syncBtn.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
