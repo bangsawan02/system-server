@@ -134,6 +134,35 @@ dari luar adalah front-proxy → wrapper → Basic Auth KasmVNC.
 WebRTC/UDP dimatikan secara implisit (tidak ada jalur UDP lewat
 proxy; klien jatuh ke websocket).
 
+### Backup profil Firefox (seperti DB OpenCode)
+
+Profil Firefox (`.config/mozilla/firefox/` dan `.mozilla/` bila ada —
+riwayat, bookmark, cookie, login tersimpan; **cache dikecualikan**) di-snapshot
+berkala sebagai `firefox-profile.tar.gz` + `firefox-manifest.json` ke repo
+GitHub privat **yang sama** dengan backup DB OpenCode
+(`<owner>/opencode-backup` dari `SYSTEM_REPO_URL`, atau slug/URL di
+`firefoxBackupRepo`), meniru mekanisme project `opencode-backup`:
+
+- commit **rolling satu commit** bermarker sama (`opencode-backup:`) —
+  kedua project me-`amend` commit yang sama, jadi repo berisi satu
+  snapshot terbaru DB OpenCode *dan* profil Firefox berdampingan;
+- clone lokal terpisah di `/data/firefox-backup/repo` (+ `state.json`),
+  auth lewat `GH_TOKEN` (askpass, pola sama), repo dibuat privat otomatis
+  via API bila belum ada (`firefoxBackupAutoCreate`);
+- interval default 600 detik (`firefoxBackupIntervalSec`), snapshot
+  pertama ±30 detik setelah wrapper start. Atur lewat halaman
+  `/desktop/__settings` atau `PUT /__settings` (field `firefoxBackup*`),
+  dan trigger manual kapan saja:
+
+```bash
+curl -H "Authorization: Bearer $SERVER_TOKEN" -X POST http://127.0.0.1:5059/__firefox-backup
+curl http://127.0.0.1:5059/__status   # field firefoxBackup: lastAt/lastSize/lastError/nextInSec
+```
+
+Restore manual (sesi desktop/Firefox berhenti dulu, mis. restart project
+`desktop` setelahnya): ekstrak `firefox-profile.tar.gz` dari repo backup ke
+`/data/desktop/home` lalu `chown -R desktop:desktop` dir mozilla-nya.
+
 ## Kelola (tanpa restart container)
 
 ```bash

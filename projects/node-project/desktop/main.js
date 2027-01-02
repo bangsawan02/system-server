@@ -30,6 +30,9 @@
  *     (anak wrapper ini), wrapper + proyek lain + OpenCode tetap hidup.
  *   - Bila XFCE/KasmVNC mati di tengah jalan, wrapper me-restart-nya
  *     sendiri dengan backoff — container tidak ikut restart.
+ *   - Profil Firefox di-snapshot berkala (tar.gz) ke repo GitHub PRIVAT
+ *     yang sama dengan backup DB OpenCode (default <owner>/opencode-backup),
+ *     dengan commit rolling bermarker sama — seperti DB OpenCode.
  *
  * Perintah:
  *   node main.js serve    Jalankan wrapper + KasmVNC/XFCE (default)
@@ -39,6 +42,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const os = require('os');
 const path = require('path');
@@ -68,6 +72,41 @@ const FIREFOX_TAR = path.join(DOWNLOADS_DIR, 'firefox-esr-latest.tar.xz');
 // besar sudah datang bersama stack XFCE; yang dicek/dipasang di sini
 // hanya yang kurang (mis. libasound2 di container segar).
 const FIREFOX_DEPS = ['libasound2', 'libgtk-3-0', 'libnss3', 'libnspr4', 'libdbus-glib-1-2', 'libxt6'];
+// Backup profil Firefox meniru project opencode-backup: snapshot tar.gz
+// berkala di-push ke repo privat yang SAMA (default <owner>/opencode-backup,
+// file firefox-profile.tar.gz + firefox-manifest.json berdampingan dengan
+// opencode.db.gz) memakai SATU commit rolling bermarker identik
+// ('opencode-backup:') agar kedua project saling me-amend commit yang sama
+// alih-alih menimpa. Clone lokal terpisah di FF_BACKUP_DIR supaya worktree
+// kedua project tidak saling reset saat snapshot bersamaan.
+const FF_BACKUP_DIR = process.env.FIREFOX_BACKUP_DIR || '/data/firefox-backup';
+const FF_BACKUP_REPO_DIR = path.join(FF_BACKUP_DIR, 'repo');
+const FF_BACKUP_STATE = path.join(FF_BACKUP_DIR, 'state.json');
+const FF_BACKUP_TMP = path.join(FF_BACKUP_DIR, '.tmp');
+const FF_SNAPSHOT_MARKER = 'opencode-backup:'; // harus sama dengan MARKER di opencode-backup/backup.js
+const FF_TAR_EXCLUDES = [
+  '*/cache2', '*/Cache', '*/startupCache', '*/shader-cache',
+  '*/storage/default/*/cache', '*/.parentlock', '*/lock',
+  '*.sqlite-wal', '*.sqlite-shm', '*.sqlite-journal', '*-wal', '*-shm',
+  // Blob besar yang diunduh ulang Firefox sendiri (bukan data pengguna);
+  // dikeluarkan supaya snapshot tetap jauh di bawah batas file GitHub 100MB.
+  '*/security_state/crlite.filter', '*/gmp-*', '*/storage/permanent/chrome',
+];
+const FF_BACKUP_README = `# Backup profil Firefox ESR
+
+Repo ini berisi snapshot terbaru DB OpenCode (project \`opencode-backup\`)
+DAN profil Firefox ESR dari desktop di rute \`/desktop/\` (project
+\`desktop\`, file \`firefox-profile.tar.gz\` + \`firefox-manifest.json\`),
+ditulis otomatis oleh system-server. Isinya bisa memuat sesi chat DAN
+data browser (riwayat, cookie, login tersimpan) — repo ini PRIVAT.
+
+Restore profil Firefox (sesi desktop/Firefox harus berhenti dulu):
+
+\`\`\`bash
+tar -xzf firefox-profile.tar.gz -C /data/desktop/home
+chown -R desktop:desktop /data/desktop/home/.config/mozilla /data/desktop/home/.mozilla 2>/dev/null || true
+\`\`\`
+`;
 const OS_USER = 'desktop'; // user unix pemilik sesi XFCE (terpisah dari user login VNC)
 const XFCE_PACKAGES = [
   'xfce4-session', 'xfwm4', 'xfce4-panel', 'xfdesktop4', 'thunar',
@@ -172,6 +211,12 @@ function defaultSettings() {
     publicPrefix: 'desktop',
     autoInstall: true,
     kasmVersion: '1.5.2',
+    firefoxBackupEnabled: true,
+    firefoxBackupIntervalSec: 600,
+    firefoxBackupRepo: '', // kosong = repo yang sama dengan opencode-backup (<owner>/opencode-backup)
+    firefoxBackupBranch: 'main',
+    firefoxBackupRolling: true,
+    firefoxBackupAutoCreate: true,
   };
 }
 
@@ -190,6 +235,13 @@ function envSeedSettings() {
   int('DESKTOP_INTERNAL_PORT', 'internalPort');
   str('DESKTOP_PUBLIC_PREFIX', 'publicPrefix');
   str('DESKTOP_KASM_VERSION', 'kasmVersion');
+  str('FIREFOX_BACKUP_REPO', 'firefoxBackupRepo');
+  str('FIREFOX_BACKUP_BRANCH', 'firefoxBackupBranch');
+  int('FIREFOX_BACKUP_INTERVAL_SEC', 'firefoxBackupIntervalSec');
+  if (process.env.FIREFOX_BACKUP_ENABLED === '0') seed.firefoxBackupEnabled = false;
+  if (process.env.FIREFOX_BACKUP_ENABLED === '1') seed.firefoxBackupEnabled = true;
+  if (process.env.FIREFOX_BACKUP_ROLLING === '0') seed.firefoxBackupRolling = false;
+  if (process.env.FIREFOX_BACKUP_AUTO_CREATE === '0') seed.firefoxBackupAutoCreate = false;
   if (process.env.DESKTOP_AUTO_INSTALL === '0') seed.autoInstall = false;
   if (process.env.DESKTOP_AUTO_INSTALL === '1') seed.autoInstall = true;
   return seed;
@@ -230,6 +282,24 @@ function sanitizeSettings(input, base) {
     out.publicPrefix = v;
   }
   if ('autoInstall' in input) out.autoInstall = input.autoInstall === true;
+  if ('firefoxBackupEnabled' in input) out.firefoxBackupEnabled = input.firefoxBackupEnabled === true;
+  if ('firefoxBackupRolling' in input) out.firefoxBackupRolling = input.firefoxBackupRolling === true;
+  if ('firefoxBackupAutoCreate' in input) out.firefoxBackupAutoCreate = input.firefoxBackupAutoCreate === true;
+  if ('firefoxBackupIntervalSec' in input) {
+    const v = Number(input.firefoxBackupIntervalSec);
+    if (!Number.isInteger(v) || v < 60 || v > 86400) bad('firefoxBackupIntervalSec harus bilangan 60..86400');
+    out.firefoxBackupIntervalSec = v;
+  }
+  if ('firefoxBackupRepo' in input) {
+    const v = String(input.firefoxBackupRepo || '').trim();
+    if (v.length > 300 || /[\s\n\r\0]/.test(v)) bad('firefoxBackupRepo tidak valid');
+    out.firefoxBackupRepo = v;
+  }
+  if ('firefoxBackupBranch' in input) {
+    const v = String(input.firefoxBackupBranch || '').trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(v) || v.includes('..')) bad('firefoxBackupBranch tidak valid');
+    out.firefoxBackupBranch = v;
+  }
   if ('kasmVersion' in input) {
     const v = String(input.kasmVersion || '');
     if (!/^\d+\.\d+\.\d+$/.test(v)) bad('kasmVersion harus format x.y.z');
@@ -469,6 +539,413 @@ async function ensureFirefox() {
   if (!firefoxInstalled()) {
     throw new Error(`Firefox ESR tetap tidak ada di ${FIREFOX_BIN} setelah install`);
   }
+}
+
+// --- Backup profil Firefox ke GitHub (meniru opencode-backup) ----------------
+// Snapshot berkala .config/mozilla/firefox (+ .mozilla bila ada) sebagai
+// firefox-profile.tar.gz di repo privat yang sama dengan DB OpenCode.
+// Commit-nya rolling bermarker sama ('opencode-backup:') sehingga kedua
+// project me-amend SATU commit berisi kedua snapshot — file masing-masing
+// (opencode.db.gz/manifest.json vs firefox-profile.tar.gz/
+// firefox-manifest.json) tidak saling terhapus karena prepareClone selalu
+// reset ke HEAD remote terbaru sebelum menulis file sendiri.
+
+const backupState = {
+  inProgress: false,
+  lastAt: null,
+  lastSha256: null,
+  lastSize: null,
+  lastError: null,
+  consecutiveFailures: 0,
+  nextAt: 0,
+};
+
+function tailText(text, n = 2) {
+  return String(text || '').trim().split(/\r?\n/).filter(Boolean).slice(-n).join(' ');
+}
+
+function runCapture(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = ''; let err = '';
+    child.stdout.on('data', (d) => { out = (out + d).slice(-1024 * 1024); });
+    child.stderr.on('data', (d) => { err = (err + d).slice(-1024 * 1024); });
+    child.on('error', (e) => resolve({ code: -1, stdout: out, stderr: `${err} ${e.message}` }));
+    child.on('close', (code) => resolve({ code, stdout: out, stderr: err }));
+    if (opts.timeoutMs) {
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, opts.timeoutMs);
+    }
+  });
+}
+
+function loadFFBackupState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(FF_BACKUP_STATE, 'utf8'));
+    for (const k of ['lastAt', 'lastSha256', 'lastSize', 'lastError', 'consecutiveFailures']) {
+      if (s[k] !== undefined) backupState[k] = s[k];
+    }
+  } catch {}
+}
+
+function saveFFBackupState() {
+  try {
+    writeAtomic(FF_BACKUP_STATE, JSON.stringify({
+      lastAt: backupState.lastAt,
+      lastSha256: backupState.lastSha256,
+      lastSize: backupState.lastSize,
+      lastError: backupState.lastError,
+      consecutiveFailures: backupState.consecutiveFailures,
+      updatedAt: nowIso(),
+    }, null, 2) + '\n', 0o600);
+  } catch {}
+}
+
+function firefoxProfileSources() {
+  // Firefox 153 (ESR terbaru) menyimpan profil di XDG_CONFIG_HOME;
+  // Firefox lama di ~/.mozilla. Keduanya disnapshot bila ada.
+  return ['.config/mozilla/firefox', '.mozilla'].filter((rel) => {
+    try { return fs.statSync(path.join(HOME_DIR, rel)).isDirectory(); } catch { return false; }
+  });
+}
+
+function firefoxVersion() {
+  try {
+    const ini = fs.readFileSync(path.join(FIREFOX_DIR, 'application.ini'), 'utf8');
+    const m = ini.match(/^Version=(.+)$/m);
+    return m ? m[1].trim() : null;
+  } catch { return null; }
+}
+
+function ffApiRequest(method, apiPath, body) {
+  const token = process.env.GH_TOKEN || '';
+  return new Promise((resolve, reject) => {
+    if (!token) { reject(new Error('GH_TOKEN kosong')); return; }
+    const payload = body ? JSON.stringify(body) : null;
+    const req = https.request({
+      hostname: 'api.github.com', path: apiPath, method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': PROJECT,
+        ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+      },
+      timeout: 30000,
+    }, (res) => {
+      let data = '';
+      res.on('data', (d) => { data += d; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(data); } catch {}
+        resolve({ status: res.statusCode, json, text: data });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout API GitHub')));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+let _ffApiLogin;
+async function ffApiUserLogin() {
+  if (_ffApiLogin !== undefined) return _ffApiLogin;
+  _ffApiLogin = null;
+  try {
+    const r = await ffApiRequest('GET', '/user');
+    if (r.status === 200 && r.json && r.json.login) _ffApiLogin = r.json.login;
+  } catch {}
+  return _ffApiLogin;
+}
+
+let _ffDerivedOwner;
+function ffDerivedOwner() {
+  if (_ffDerivedOwner !== undefined) return _ffDerivedOwner;
+  _ffDerivedOwner = null;
+  const fromUrl = (u) => {
+    const m = String(u || '').match(/github\.com[:/]([^/]+)\//);
+    return m ? m[1] : null;
+  };
+  _ffDerivedOwner = fromUrl(process.env.SYSTEM_REPO_URL);
+  if (!_ffDerivedOwner) {
+    const dir = process.env.SYSTEM_REPO_DIR || '/workspace/system-server-repo';
+    try {
+      const r = spawnSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 5000 });
+      _ffDerivedOwner = fromUrl(r.stdout);
+    } catch {}
+  }
+  return _ffDerivedOwner;
+}
+
+// Default (repo kosong di settings): repo yang sama dengan backup DB
+// OpenCode, yaitu <owner>/opencode-backup.
+async function resolveFFBackupTarget() {
+  const raw = String(settings.firefoxBackupRepo || '').trim();
+  const fallbackSlug = async () => {
+    const owner = ffDerivedOwner() || await ffApiUserLogin();
+    return owner ? `${owner}/opencode-backup` : 'opencode-backup';
+  };
+  if (!raw) {
+    const slug = await fallbackSlug();
+    return { cloneUrl: `https://github.com/${slug}.git`, slug: slug.includes('/') ? slug : null, display: slug };
+  }
+  if (/^(https?:\/\/|ssh:\/\/|git@|file:\/\/)/.test(raw)) {
+    const m = raw.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/);
+    const slug = m ? m[1] : null;
+    return { cloneUrl: raw, slug, display: slug || raw.replace(/\/\/[^@/]+@/, '//***@') };
+  }
+  if (raw.includes('/')) {
+    return { cloneUrl: `https://github.com/${raw}.git`, slug: raw, display: raw };
+  }
+  const owner = ffDerivedOwner() || await ffApiUserLogin();
+  if (owner) {
+    const slug = `${owner}/${raw}`;
+    return { cloneUrl: `https://github.com/${slug}.git`, slug, display: slug };
+  }
+  return { cloneUrl: `https://github.com/${raw}.git`, slug: null, display: raw };
+}
+
+async function ffCreateRepo(slug) {
+  const [owner, name] = String(slug).split('/');
+  if (!name) throw new Error(`slug repo tidak valid: ${slug}`);
+  const body = {
+    name,
+    private: true,
+    description: 'Snapshot DB OpenCode + profil Firefox ESR (otomatis oleh system-server). PRIVAT — berisi data sesi & browser.',
+    auto_init: false,
+  };
+  let r;
+  const myLogin = await ffApiUserLogin();
+  if (!owner || (myLogin && owner === myLogin)) {
+    r = await ffApiRequest('POST', '/user/repos', body);
+  } else {
+    r = await ffApiRequest('POST', `/orgs/${owner}/repos`, body);
+    if (r.status === 404) r = await ffApiRequest('POST', '/user/repos', body);
+  }
+  if (r.status === 201) { log(`repo privat dibuat otomatis: ${slug}`); return true; }
+  if (r.status === 422) { log(`repo ${slug} sudah ada (422) — lanjut memakai yang ada`); return true; }
+  throw new Error(`gagal membuat repo ${slug} via API (HTTP ${r.status}): ${tailText(r.text, 2)}`);
+}
+
+let _ffAskpassFile = null;
+function ffGitEnv() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  if (!process.env.GH_TOKEN || process.env.GIT_ASKPASS) return env;
+  if (!_ffAskpassFile) {
+    try {
+      _ffAskpassFile = path.join(os.tmpdir(), `desktop-firefox-askpass-${process.pid}`);
+      fs.writeFileSync(_ffAskpassFile, [
+        '#!/bin/sh',
+        'case "$1" in',
+        "    *Username*) printf '%s\\n' 'x-access-token' ;;",
+        '    *Password*) printf \'%s\\n\' "$GH_TOKEN" ;;',
+        '    *) exit 1 ;;',
+        'esac',
+        '',
+      ].join('\n'), { mode: 0o700 });
+    } catch { _ffAskpassFile = null; }
+  }
+  if (_ffAskpassFile) {
+    env.GIT_ASKPASS = _ffAskpassFile;
+    env.GH_TOKEN = process.env.GH_TOKEN;
+  }
+  return env;
+}
+function cleanupFFAskpass() {
+  if (_ffAskpassFile) {
+    try { fs.unlinkSync(_ffAskpassFile); } catch {}
+    _ffAskpassFile = null;
+  }
+}
+function gitFF(args, opts = {}) {
+  return runCapture('git', args, { cwd: opts.cwd, env: ffGitEnv(), timeoutMs: opts.timeoutMs || 60000 });
+}
+function normalizeFFRepoUrl(u) {
+  return String(u || '').trim()
+    .replace(/\.git$/, '')
+    .replace(/^git@github\.com:/, 'https://github.com/')
+    .replace(/^https?:\/\/[^@/]+@/, 'https://')
+    .toLowerCase();
+}
+
+async function prepareFFClone(target) {
+  const branch = settings.firefoxBackupBranch;
+  fs.mkdirSync(FF_BACKUP_DIR, { recursive: true });
+  const dir = FF_BACKUP_REPO_DIR;
+
+  if (fs.existsSync(path.join(dir, '.git'))) {
+    const cur = await gitFF(['remote', 'get-url', 'origin'], { cwd: dir });
+    if (normalizeFFRepoUrl(cur.stdout) !== normalizeFFRepoUrl(target.cloneUrl)) {
+      const aside = `${dir}.old-${Date.now()}`;
+      log(`remote clone Firefox lama (${cur.stdout.trim()}) != tujuan (${target.display}); dipindah ke ${aside}`);
+      fs.renameSync(dir, aside);
+    }
+  }
+
+  if (!fs.existsSync(path.join(dir, '.git'))) {
+    let r = await gitFF(['clone', '--quiet', target.cloneUrl, dir], { timeoutMs: 180000 });
+    if (r.code !== 0 && settings.firefoxBackupAutoCreate && target.slug && process.env.GH_TOKEN) {
+      log(`clone gagal (${tailText(r.stderr)}); mencoba membuat repo ${target.slug} via API...`);
+      await ffCreateRepo(target.slug);
+      r = await gitFF(['clone', '--quiet', target.cloneUrl, dir], { timeoutMs: 180000 });
+    }
+    if (r.code !== 0) {
+      throw new Error(`gagal clone ${target.display}: ${tailText(r.stderr)} (pastikan repo ada & GH_TOKEN punya akses, atau set firefoxBackupRepo)`);
+    }
+  }
+
+  for (const [k, v] of [['user.name', PROJECT], ['user.email', `${PROJECT}@localhost`]]) {
+    const cur = await gitFF(['config', '--local', k], { cwd: dir });
+    if (cur.code !== 0 || !cur.stdout.trim()) await gitFF(['config', '--local', k, v], { cwd: dir });
+  }
+
+  const ls = await gitFF(['ls-remote', '--heads', 'origin', branch], { cwd: dir, timeoutMs: 60000 });
+  const hasRemote = ls.code === 0 && ls.stdout.trim().length > 0;
+  if (hasRemote) {
+    const f = await gitFF(['fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { cwd: dir, timeoutMs: 120000 });
+    if (f.code !== 0) throw new Error(`gagal fetch ${target.display}: ${tailText(f.stderr)}`);
+    await gitFF(['checkout', '--quiet', '-B', branch, `origin/${branch}`], { cwd: dir });
+    const reset = await gitFF(['reset', '--hard', '--quiet', `origin/${branch}`], { cwd: dir });
+    if (reset.code !== 0) throw new Error(`gagal reset ke origin/${branch}: ${tailText(reset.stderr)}`);
+  } else {
+    await gitFF(['symbolic-ref', 'HEAD', `refs/heads/${branch}`], { cwd: dir });
+  }
+  const head = await gitFF(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: dir });
+  return { dir, hasRemoteBranch: hasRemote, hasHead: head.code === 0 };
+}
+
+async function commitFFPush(dir, sha) {
+  const branch = settings.firefoxBackupBranch;
+  const msg = `${FF_SNAPSHOT_MARKER} ${nowIso()} firefox-sha256:${sha.slice(0, 12)}`;
+  await gitFF(['add', '--', 'firefox-profile.tar.gz', 'firefox-manifest.json', 'FIREFOX-BACKUP-README.md'], { cwd: dir });
+  const st = await gitFF(['status', '--porcelain'], { cwd: dir });
+  if (!st.stdout.trim()) return { pushed: false, unchanged: true, amended: false };
+
+  const headRes = await gitFF(['log', '-1', '--format=%s'], { cwd: dir });
+  const headSubject = headRes.code === 0 ? headRes.stdout.trim() : '';
+  const forceAmend = settings.firefoxBackupRolling && headSubject.startsWith(FF_SNAPSHOT_MARKER);
+
+  const c = forceAmend
+    ? await gitFF(['commit', '--amend', '--quiet', '-m', msg], { cwd: dir })
+    : await gitFF(['commit', '--quiet', '-m', msg], { cwd: dir });
+  if (c.code !== 0) throw new Error(`git commit Firefox gagal: ${tailText(c.stderr)}`);
+  const p = forceAmend
+    ? await gitFF(['push', '--force-with-lease', '--quiet', 'origin', `HEAD:refs/heads/${branch}`], { cwd: dir, timeoutMs: 180000 })
+    : await gitFF(['push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`], { cwd: dir, timeoutMs: 180000 });
+  if (p.code !== 0) {
+    throw new Error(`git push Firefox gagal: ${tailText(p.stderr)} (snapshot berikutnya akan dicoba ulang dari HEAD remote terbaru)`);
+  }
+  return { pushed: true, unchanged: false, amended: forceAmend };
+}
+
+async function snapshotFirefox(reason = 'manual') {
+  if (backupState.inProgress) throw new Error('snapshot Firefox sedang berjalan');
+  backupState.inProgress = true;
+  let tmpTar = null;
+  try {
+    const sources = firefoxProfileSources();
+    if (sources.length === 0) {
+      const err = new Error(`profil Firefox belum ada (dicari di ${HOME_DIR}/.config/mozilla/firefox dan ${HOME_DIR}/.mozilla) — jalankan Firefox sekali dulu`);
+      err.code = 'NO_PROFILE';
+      throw err;
+    }
+    fs.mkdirSync(FF_BACKUP_TMP, { recursive: true });
+    tmpTar = path.join(FF_BACKUP_TMP, `firefox-profile-${Date.now()}.tar.gz`);
+    const tarArgs = ['-czf', tmpTar,
+      ...FF_TAR_EXCLUDES.flatMap((p) => [`--exclude=${p}`]),
+      '-C', HOME_DIR, ...sources];
+    const tr = await runCapture('tar', tarArgs, { timeoutMs: 300000 });
+    if (tr.code !== 0) throw new Error(`tar profil Firefox gagal (exit ${tr.code}): ${tailText(tr.stderr)}`);
+    const size = fs.statSync(tmpTar).size;
+    if (size < 1024) throw new Error(`snapshot terlalu kecil (${size} byte) — push dibatalkan`);
+    const sha = sha256String(fs.readFileSync(tmpTar));
+
+    const target = await resolveFFBackupTarget();
+    const prep = await prepareFFClone(target);
+    fs.copyFileSync(tmpTar, path.join(prep.dir, 'firefox-profile.tar.gz'));
+    const manifest = {
+      createdAt: nowIso(),
+      reason,
+      firefoxEsrVersion: firefoxVersion(),
+      sources,
+      excludes: FF_TAR_EXCLUDES,
+      tarFile: 'firefox-profile.tar.gz',
+      tarSha256: sha,
+      tarSize: size,
+      repo: target.display,
+      branch: settings.firefoxBackupBranch,
+      note: 'Restore: berhenti dulu sesi desktop/Firefox, lalu tar -xzf firefox-profile.tar.gz -C /data/desktop/home',
+    };
+    fs.writeFileSync(path.join(prep.dir, 'firefox-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    fs.writeFileSync(path.join(prep.dir, 'FIREFOX-BACKUP-README.md'), FF_BACKUP_README);
+
+    const result = await commitFFPush(prep.dir, sha);
+    backupState.lastAt = manifest.createdAt;
+    backupState.lastSha256 = sha;
+    backupState.lastSize = size;
+    backupState.lastError = null;
+    backupState.consecutiveFailures = 0;
+    saveFFBackupState();
+    log(`snapshot Firefox selesai (${reason}): ${target.display} ${size} byte sha256:${sha.slice(0, 12)} ${result.pushed ? (result.amended ? 'commit rolling' : 'commit baru') : 'tanpa perubahan di git'}`);
+    return {
+      ok: true, reason, repo: target.display, branch: settings.firefoxBackupBranch,
+      size, sha256: sha, pushed: result.pushed, amended: result.amended, unchanged: result.unchanged,
+    };
+  } catch (err) {
+    backupState.lastError = err.message;
+    backupState.consecutiveFailures = (backupState.consecutiveFailures || 0) + 1;
+    saveFFBackupState();
+    throw err;
+  } finally {
+    backupState.inProgress = false;
+    if (tmpTar) { try { fs.unlinkSync(tmpTar); } catch {} }
+  }
+}
+
+async function backupLoop() {
+  while (!state.shuttingDown) {
+    try {
+      if (settings.firefoxBackupEnabled && !backupState.inProgress && backupState.nextAt && Date.now() >= backupState.nextAt) {
+        if (firefoxProfileSources().length === 0) {
+          backupState.lastError = 'profil Firefox belum ditemukan — snapshot berkala menunggu Firefox dijalankan sekali';
+          saveFFBackupState();
+          log(backupState.lastError);
+        } else {
+          try {
+            await snapshotFirefox('periodic');
+          } catch (err) {
+            log(`snapshot Firefox berkala gagal: ${err.message}`);
+          }
+        }
+        backupState.nextAt = Date.now() + settings.firefoxBackupIntervalSec * 1000;
+      }
+    } catch (err) {
+      log(`loop backup Firefox error: ${err.message}`);
+    }
+    await sleepInterruptible(2000);
+  }
+}
+
+function ffBackupStatus() {
+  return {
+    enabled: settings ? settings.firefoxBackupEnabled : true,
+    intervalSec: settings ? settings.firefoxBackupIntervalSec : 600,
+    repo: settings && settings.firefoxBackupRepo ? settings.firefoxBackupRepo : '(repo opencode-backup yang sama)',
+    branch: settings ? settings.firefoxBackupBranch : 'main',
+    rolling: settings ? settings.firefoxBackupRolling : true,
+    dir: FF_BACKUP_DIR,
+    inProgress: backupState.inProgress,
+    lastAt: backupState.lastAt,
+    lastSize: backupState.lastSize,
+    lastSha256: backupState.lastSha256 ? backupState.lastSha256.slice(0, 12) : null,
+    lastError: backupState.lastError,
+    consecutiveFailures: backupState.consecutiveFailures || 0,
+    nextInSec: backupState.nextAt ? Math.max(0, Math.round((backupState.nextAt - Date.now()) / 1000)) : null,
+  };
 }
 
 // --- User unix + home XFCE ---------------------------------------------------
@@ -832,6 +1309,7 @@ function statusPayload() {
     resolution: `${settings.width}x${settings.height}x${settings.depth}`,
     publicPrefix: settings.publicPrefix,
     firefoxEsr: firefoxInstalled(),
+    firefoxBackup: ffBackupStatus(),
     installsLogTail: installTail.slice(-5),
     time: nowIso(),
   };
@@ -888,6 +1366,13 @@ pre{background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;white-space:
 <label>Port internal KasmVNC (loopback, 1025–65535)</label><input type="number" id="internalPort">
 <label>Prefix publik (mis. desktop)</label><input type="text" id="publicPrefix">
 <label><input type="checkbox" id="autoInstall"> Auto-install XFCE/KasmVNC bila binary hilang</label>
+<hr>
+<label><input type="checkbox" id="ffEnabled"> Backup profil Firefox ke GitHub</label>
+<p class="hint">Snapshot profil Firefox (riwayat, bookmark, cookie, login tersimpan — tanpa cache) berkala ke repo privat yang sama dengan backup DB OpenCode.</p>
+<label>Interval backup Firefox (detik, 60–86400)</label><input type="number" id="ffInterval">
+<label>Repo backup Firefox (kosongkan = repo opencode-backup yang sama)</label><input type="text" id="ffRepo" placeholder="kosong = opencode-backup">
+<label><input type="checkbox" id="ffRolling"> Rolling commit (satu commit snapshot, berbagi dengan OpenCode)</label>
+<button id="ffBackupBtn">Snapshot Firefox Sekarang</button>
 <button id="loadBtn">Muat Pengaturan</button> <button id="saveBtn">Simpan + Restart KasmVNC</button>
 <pre id="out"></pre>
 </div>
@@ -910,9 +1395,22 @@ $('loadBtn').onclick = async () => {
     const s = j.settings;
     for (const k of ['username','width','height','display','internalPort','publicPrefix']) $(k).value = s[k];
     $('autoInstall').checked = !!s.autoInstall;
+    $('ffEnabled').checked = s.firefoxBackupEnabled !== false;
+    $('ffInterval').value = s.firefoxBackupIntervalSec || 600;
+    $('ffRepo').value = s.firefoxBackupRepo || '';
+    $('ffRolling').checked = s.firefoxBackupRolling !== false;
     $('password').value = '';
     out(s);
   } catch (e) { out(String(e)); }
+};
+$('ffBackupBtn').onclick = async () => {
+  $('ffBackupBtn').disabled = true;
+  try {
+    const r = await fetch('__firefox-backup', { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok() } });
+    const t = await r.text();
+    out('HTTP ' + r.status + '\n' + t);
+  } catch (e) { out(String(e)); }
+  $('ffBackupBtn').disabled = false;
 };
 $('saveBtn').onclick = async () => {
   $('saveBtn').disabled = true;
@@ -922,6 +1420,10 @@ $('saveBtn').onclick = async () => {
       height: Number($('height').value), display: Number($('display').value),
       internalPort: Number($('internalPort').value), publicPrefix: $('publicPrefix').value.trim(),
       autoInstall: $('autoInstall').checked,
+      firefoxBackupEnabled: $('ffEnabled').checked,
+      firefoxBackupIntervalSec: Number($('ffInterval').value),
+      firefoxBackupRepo: $('ffRepo').value.trim(),
+      firefoxBackupRolling: $('ffRolling').checked,
     };
     const pw = $('password').value;
     if (pw) body.password = pw;
@@ -1051,6 +1553,15 @@ async function handleHttp(req, res) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(SETTINGS_HTML);
   }
+  if (req.method === 'POST' && p === '/__firefox-backup') {
+    if (!isAuthorized(req)) return sendJson(res, 401, { error: 'token tidak valid / tidak diberikan' });
+    try {
+      const r = await snapshotFirefox('manual');
+      return sendJson(res, 200, { ...r, firefoxBackup: ffBackupStatus() });
+    } catch (err) {
+      return sendJson(res, err.code === 'NO_PROFILE' ? 409 : 500, { error: err.message, firefoxBackup: ffBackupStatus() });
+    }
+  }
   if (req.method === 'POST' && p === '/__restart') {
     if (!isAuthorized(req)) return sendJson(res, 401, { error: 'token tidak valid / tidak diberikan' });
     await restartKasm('manual via /__restart');
@@ -1112,6 +1623,7 @@ async function serve() {
     state.shuttingDown = true;
     log(`menerima ${sig}, menghentikan KasmVNC/XFCE ...`);
     try { server.close(); } catch {}
+    cleanupFFAskpass();
     try { await stopKasm('shutdown'); } catch {}
     writeStatusFile();
     process.exit(0);
@@ -1119,8 +1631,11 @@ async function serve() {
   process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
   process.on('SIGINT', () => { void shutdown('SIGINT'); });
 
+  loadFFBackupState();
+  backupState.nextAt = Date.now() + 30000; // snapshot pertama ~30d setelah start, lalu per interval
   void manageLoop();
   void healthLoop();
+  void backupLoop();
 }
 
 async function cmdStatus() {
