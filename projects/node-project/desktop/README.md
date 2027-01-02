@@ -108,6 +108,7 @@ curl http://127.0.0.1:5059/__healthz
 | `home/.vnc/kasmvnc.yaml` | Hasil generate dari settings setiap start — jangan edit manual |
 | `home/.kasmpasswd` | Kredensial KasmVNC (hash) untuk user di settings |
 | `downloads/*.deb` | Cache `.deb` KasmVNC (versi dari `kasmVersion`) |
+| `tls/server.crt` + `tls/server.key` | Cert/key lokal yang dibuat otomatis. kasmvncserver selalu menuntut file ini terbaca user sesi walau protokol HTTP (≠ snakeoil sistem yang 640 `root:ssl-cert`) |
 | `logs/install.log` | Output apt-get/curl saat install on-demand |
 | `logs/kasmvncserver.log` | stdout/stderr `kasmvncserver -fg` |
 | `status.json` | Status terakhir wrapper (dibaca `npm run status` bila HTTP tak menjawab) |
@@ -144,6 +145,12 @@ Matikan project ini saja: set `ENABLE=0` di `project.env` lalu
 - **HTTPS**: KasmVNC internal sengaja HTTP loopback. Bila platform
   publish menyajikan HTTPS (seperti `*.manus.space`), klien memakai
   `wss://` ke front-proxy dan parameter `path` tetap `desktop/websockify`.
+- **Blacklist IP KasmVNC dibuat nyaris tak pernah memicu**
+  (`blacklist_threshold: 1000000` di yaml hasil generate): semua
+  pengunjung tampak dari `127.0.0.1` (front-proxy + wrapper), jadi
+  blacklist berbasis IP standar hanya akan mengunci pengguna sah
+  setelah salah password beberapa kali. Pengaman yang aktif adalah
+  Basic Auth KasmVNC itu sendiri + bind loopback internal.
 - **Multi-monitor/screen.html** juga dibantu redirect `path=` oleh
   wrapper; frame WebRTC tidak dipakai, jalur websocket yang diteruskan.
 - **Versi KasmVNC** di-pin lewat `kasmVersion` (default `1.5.2`,
